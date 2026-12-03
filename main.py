@@ -38,6 +38,8 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 DEFAULT_GC_ID = os.environ.get("DEFAULT_GC_ID", "").strip()
 
+SUDO_LOCK_MESSAGE = "jab me kisi ko sudo du to vo hi bus use kr paye"
+
 
 def normalize_chat_ref(raw: str) -> str:
     cleaned = raw.strip()
@@ -128,6 +130,7 @@ db_lock = threading.Lock()
 def load_db() -> dict:
     default_data = {
         "users": {},
+        "sudo_users": [],
         "coupons": {},
         "observed_profiles": {},
         "saved_gcs": {},
@@ -146,6 +149,7 @@ def load_db() -> dict:
         for k, v in default_data.items():
             if k not in data:
                 data[k] = v
+        data.setdefault("sudo_users", [])
         data.setdefault("owner_state", {"active_gc": None, "last_gc": None, "live_mirror": True})
         data["owner_state"].setdefault("last_gc", None)
         return data
@@ -162,6 +166,13 @@ def save_db(data: dict):
 
 
 db = load_db()
+
+
+def has_sudo(user_id: int) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    sudo_list = [int(x) for x in db.get("sudo_users", []) if str(x).lstrip("-").isdigit()]
+    return user_id in sudo_list
 
 
 def ensure_user(user_id: int, referrer_id: int | None = None) -> tuple[dict, bool]:
@@ -265,6 +276,38 @@ def format_uptime(seconds: float) -> str:
 # ==========================================
 # 4. KEYBOARDS & MENUS (MAIN + PAGE 1 & 2)
 # ==========================================
+ALL_MENU_BUTTONS = {
+    "🔍 TELEGRAM",
+    "📱 NUMBER",
+    "👤 SELECT USER",
+    "📂 OPEN-OSINT-MENU",
+    "🎟️ COUPON",
+    "🎁 REFER & EARN",
+    "💳 BUY CREDIT",
+    "👤 MY-ACCOUNT-INFO",
+    "🆔 MY ID",
+    "⚡ QUICK TOOLS",
+    "👨‍👩‍👧 AADHAR-FAM",
+    "🪪 AADHAR-INFO",
+    "🚗 VEHICLE-NUM",
+    "🚘 VEHICLE-INFO",
+    "🌐 IP-INFO",
+    "📮 PIN-CODE",
+    "🏦 IFSC",
+    "🔄 SWITCH-PAGE 2",
+    "🔄 SWITCH-PAGE 1",
+    "🏠 MAIN MENU",
+    "🗂️ LEAK-OSINT",
+    "🗳️ VOTER-INFO",
+    "📄 MOBILE-RC",
+    "💸 UPI-INFO",
+    "🔥 LPG-INFO",
+    "🌐 PAK-INFO",
+    "🚦 CHALLAN",
+    "📲 IMEI",
+    "🍚 RATION",
+}
+
 UNAVAILABLE_BUTTONS = {
     "👨‍👩‍👧 AADHAR-FAM",
     "🪪 AADHAR-INFO",
@@ -581,7 +624,7 @@ async def build_whois_report(domain_raw: str) -> str:
 # 6. FORCE-SUB & USER COMMANDS
 # ==========================================
 async def get_missing_channels(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> list[str]:
-    if not FORCE_SUB_ITEMS or user_id == OWNER_ID:
+    if not FORCE_SUB_ITEMS or has_sudo(user_id):
         return []
     missing: list[str] = []
     for idx, (chat_ref, _) in enumerate(FORCE_SUB_ITEMS, start=1):
@@ -630,7 +673,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "╭──────〔 ✅ ACCESS GRANTED 〕──────╮\n"
         f"👋 Welcome, {sender.first_name or 'User'}!\n"
         f"🆔 Your ID: {sender.id}\n"
-        f"💳 Credits: {user_data['credits']} (Owner se credit milne par tools chalenge)\n"
+        f"💳 Credits: {user_data['credits']}\n"
         "╰──────────────────────────────────╯\n\n"
         "📌 MAIN MENU OPENED",
         reply_markup=main_reply_keyboard(),
@@ -917,6 +960,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /ping — Bot latency\n"
         "• /help — Show commands\n\n"
         "Owner & GC Commands:\n"
+        "• /addsudo <user_id>, /delsudo <user_id>, /sudos\n"
         "• /bak <message> — GC mein bot ke zariye message bhejna\n"
         "• /gctarget <gc_id_or_name> — Target GC set karna\n"
         "• /gcannounce <message> — GC mein announcement bhejna\n"
@@ -937,6 +981,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def run_paid_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, tool_type: str, query_text: str):
     user = update.effective_user
     if not user:
+        return
+    if not has_sudo(user.id):
+        await update.effective_message.reply_text(SUDO_LOCK_MESSAGE)
         return
     if not await is_user_subscribed(user.id, context):
         await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
@@ -1043,19 +1090,22 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type != "private":
         return
 
+    text = (msg.text or "").strip()
+
+    if text in ALL_MENU_BUTTONS and not has_sudo(user.id):
+        await msg.reply_text(SUDO_LOCK_MESSAGE)
+        return
+
     if not await is_user_subscribed(user.id, context):
         await msg.reply_text("⚠️ Pehle sabhi channels join karo aur VERIFY NOW dabao.", reply_markup=force_sub_keyboard())
         return
 
-    text = (msg.text or "").strip()
     u, _ = ensure_user(user.id)
 
     if text in UNAVAILABLE_BUTTONS:
         set_user_mode(user.id, None)
-        label = text.split(maxsplit=1)[-1]
         await msg.reply_text(
-            f"⚠️ {label} tool abhi available nahi hai (Under Maintenance).\n"
-            "Koi credit deduct nahi hua hai."
+            "ᴏʏᴇ ʙᴋʟ ᴛᴇʀᴇ ʙᴀᴀᴩ ᴋᴀ ʙᴏᴛ ɴᴀʜɪ ʜ ᴊᴀᴀ @ADARSHUU17 ᴋᴏ ʙᴀᴀᴩ ʙᴏʟ ᴋᴇ ᴀᴀ ᴡᴏ ᴅᴇɴɢᴇ ᴛᴇʀᴋᴏ ꜱᴜᴅᴏ"
         )
         return
 
@@ -1172,6 +1222,48 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==========================================
 # 8. OWNER & GC LIVE VIEW / CHAT COMMANDS
 # ==========================================
+async def addsudo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await update.effective_message.reply_text("Usage: /addsudo <user_id>")
+        return
+    uid = int(context.args[0])
+    ensure_user(uid)
+    sudo_list = db.setdefault("sudo_users", [])
+    if uid not in sudo_list:
+        sudo_list.append(uid)
+        save_db(db)
+    await update.effective_message.reply_text(f"✅ Sudo access granted to {uid}.")
+
+
+async def delsudo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await update.effective_message.reply_text("Usage: /delsudo <user_id>")
+        return
+    uid = int(context.args[0])
+    sudo_list = db.setdefault("sudo_users", [])
+    if uid in sudo_list:
+        sudo_list.remove(uid)
+        save_db(db)
+        await update.effective_message.reply_text(f"🗑️ Sudo access removed from {uid}.")
+    else:
+        await update.effective_message.reply_text("❌ User sudo list mein nahi hai.")
+
+
+async def sudos_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    sudo_list = db.get("sudo_users", [])
+    if not sudo_list:
+        await update.effective_message.reply_text(f"👑 Owner: {OWNER_ID}\n📋 Extra Sudo Users: None")
+        return
+    lines = [f"👑 Owner: {OWNER_ID}", "📋 Sudo Users:"] + [f"• {x}" for x in sudo_list]
+    await update.effective_message.reply_text("\n".join(lines))
+
+
 async def bak_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.id != OWNER_ID:
         return
@@ -1683,6 +1775,9 @@ def main():
     app.add_handler(CommandHandler("whois", whois_cmd))
     app.add_handler(CommandHandler("qr", qr_cmd))
 
+    app.add_handler(CommandHandler("addsudo", addsudo_cmd))
+    app.add_handler(CommandHandler("delsudo", delsudo_cmd))
+    app.add_handler(CommandHandler("sudos", sudos_cmd))
     app.add_handler(CommandHandler("bak", bak_cmd))
     app.add_handler(CommandHandler("gctarget", gctarget_cmd))
     app.add_handler(CommandHandler("gcannounce", gcannounce_cmd))
