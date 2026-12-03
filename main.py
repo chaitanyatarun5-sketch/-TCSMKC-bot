@@ -147,7 +147,7 @@ def set_user_mode(user_id: int, mode: str | None):
 
 
 # ==========================================
-# 4. KEYBOARDS & MENUS (ALL BUTTONS UI)
+# 4. KEYBOARDS & MENUS (MAIN + PAGE 1 & 2)
 # ==========================================
 UNAVAILABLE_BUTTONS = {
     "📱 NUMBER",
@@ -404,7 +404,7 @@ async def build_ifsc_report(ifsc_str: str) -> str:
 
 
 # ==========================================
-# 6. FORCE-SUB & ACCOUNT/CREDIT HANDLERS
+# 6. FORCE-SUB & USER COMMANDS
 # ==========================================
 async def is_user_subscribed(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if not FORCE_SUB_CHAT or user_id == OWNER_ID:
@@ -507,9 +507,36 @@ async def send_buy_credit_info(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
+async def credits_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    if not await is_user_subscribed(user.id, context):
+        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        return
+    u, _ = ensure_user(user.id)
+    await update.effective_message.reply_text(
+        f"💳 Your Credits: {u.get('credits', 0)}\n"
+        f"👥 Total Referrals: {u.get('referrals', 0)}\n"
+        f"🔍 Cost per Lookup: {LOOKUP_COST} credit"
+    )
+
+
+async def referral_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user:
+        return
+    if not await is_user_subscribed(update.effective_user.id, context):
+        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        return
+    await send_referral_info(update, context)
+
+
 async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
+        return
+    if not await is_user_subscribed(user.id, context):
+        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
     u, _ = ensure_user(user.id)
     now_ts = int(time.time())
@@ -527,6 +554,9 @@ async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def redeem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
+        return
+    if not await is_user_subscribed(user.id, context):
+        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
     if not context.args:
         set_user_mode(user.id, "coupon")
@@ -552,6 +582,33 @@ async def redeem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     coupon["used"] = coupon.get("used", 0) + 1
     save_db(db)
     await update.effective_message.reply_text(f"✅ Redeemed +{reward} credits! Balance: {u['credits']}")
+
+
+async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    t0 = time.perf_counter()
+    m = await update.effective_message.reply_text("🏓 Pinging...")
+    ms = (time.perf_counter() - t0) * 1000
+    await m.edit_text(f"🏓 Pong: {ms:.1f} ms")
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "📖 Available Commands\n"
+        "• /start — Start & main menu\n"
+        "• /tginfo <id/@username> — Telegram profile report\n"
+        "• /credits — Check credit balance\n"
+        "• /referral — Get invite link\n"
+        "• /daily — Claim 24h bonus\n"
+        "• /redeem <code> — Redeem coupon\n"
+        "• /ping — Bot latency\n"
+        "• /help — Show commands\n\n"
+        "Owner Commands:\n"
+        "• /addcredit <user_id> <amount>\n"
+        "• /addcoupon <CODE> <credits> <max_uses>\n"
+        "• /send <chat_id/@username> <message> (or reply /send <message>)\n"
+        "• /broadcast <message>\n"
+        "• /stats"
+    )
 
 
 # ==========================================
@@ -592,6 +649,15 @@ async def run_paid_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, tool
     asyncio.create_task(schedule_auto_delete(context, sent.chat_id, sent.message_id, AUTO_DELETE_SECONDS))
 
 
+async def tginfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = " ".join(context.args).strip() if context.args else ""
+    msg = update.effective_message
+    if not q and not (msg and msg.forward_origin):
+        await msg.reply_text("Usage: /tginfo <@username or user_id> ya kisi ka message forward karo.")
+        return
+    await run_paid_tool(update, context, "tg", q)
+
+
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
@@ -610,7 +676,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_user_mode(user.id, None)
         label = text.split(maxsplit=1)[-1]
         await msg.reply_text(
-            f"⚠️ **{label}** tool abhi available nahi hai (Under Maintenance).\n"
+            f"⚠️ {label} tool abhi available nahi hai (Under Maintenance).\n"
             "Koi credit deduct nahi hua hai."
         )
         return
@@ -759,15 +825,24 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================================
-# 9. STARTUP
+# 9. STARTUP (PYTHON 3.14 EVENT LOOP SAFE)
 # ==========================================
 def main():
     start_health_server()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("ping", ping_cmd))
+    app.add_handler(CommandHandler("credits", credits_cmd))
+    app.add_handler(CommandHandler("referral", referral_cmd))
     app.add_handler(CommandHandler("daily", daily_cmd))
     app.add_handler(CommandHandler("redeem", redeem_cmd))
+    app.add_handler(CommandHandler("tginfo", tginfo_cmd))
+
     app.add_handler(CommandHandler("addcredit", addcredit_cmd))
     app.add_handler(CommandHandler("addcoupon", addcoupon_cmd))
     app.add_handler(CommandHandler("send", send_cmd))
