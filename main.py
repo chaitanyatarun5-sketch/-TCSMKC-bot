@@ -41,9 +41,9 @@ FORCE_SUB_URL = os.environ.get(
 )
 
 DB_FILE = os.environ.get("DB_FILE", "auraa_bot_db.json")
-DEFAULT_CREDITS = int(os.environ.get("DEFAULT_CREDITS", "5"))
-REFERRAL_BONUS = int(os.environ.get("REFERRAL_BONUS", "2"))
-DAILY_BONUS = int(os.environ.get("DAILY_BONUS", "2"))
+DEFAULT_CREDITS = int(os.environ.get("DEFAULT_CREDITS", "0"))  # Shuru mein 0 credits
+REFERRAL_BONUS = int(os.environ.get("REFERRAL_BONUS", "0"))    # Bina owner ke free credit nahi
+DAILY_BONUS = int(os.environ.get("DAILY_BONUS", "0"))          # Bina owner ke free credit nahi
 LOOKUP_COST = int(os.environ.get("LOOKUP_COST", "1"))
 AUTO_DELETE_SECONDS = 180  # 3 minutes
 
@@ -130,8 +130,9 @@ def ensure_user(user_id: int, referrer_id: int | None = None) -> tuple[dict, boo
             ref_str = str(referrer_id)
             if ref_str in users:
                 users[uid_str]["referred_by"] = referrer_id
-                users[ref_str]["credits"] = users[ref_str].get("credits", 0) + REFERRAL_BONUS
                 users[ref_str]["referrals"] = users[ref_str].get("referrals", 0) + 1
+                if REFERRAL_BONUS > 0:
+                    users[ref_str]["credits"] = users[ref_str].get("credits", 0) + REFERRAL_BONUS
 
         save_db(db)
     else:
@@ -440,7 +441,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "╭──────〔 ✅ ACCESS GRANTED 〕──────╮\n"
         f"👋 Welcome, {sender.first_name or 'User'}!\n"
-        f"💳 Credits: {user_data['credits']} | 👥 Referrals: {user_data['referrals']}\n"
+        f"🆔 Your ID: {sender.id}\n"
+        f"💳 Credits: {user_data['credits']} (Owner se credit milne par tools chalenge)\n"
         "╰──────────────────────────────────╯\n\n"
         "📌 MAIN MENU OPENED",
         reply_markup=main_reply_keyboard(),
@@ -487,8 +489,8 @@ async def send_referral_info(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.effective_message.reply_text(
         "🎁 REFER & EARN\n"
         f"Your Link: https://t.me/{me.username}?start=ref_{user.id}\n"
-        f"Bonus per Referral: +{REFERRAL_BONUS} credits\n"
-        f"Total Referrals: {u.get('referrals', 0)}"
+        f"Total Referrals: {u.get('referrals', 0)}\n"
+        "Note: Credits sirf Owner (/addcredit) ya valid Coupon se milte hain."
     )
 
 
@@ -498,12 +500,11 @@ async def send_buy_credit_info(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     u, _ = ensure_user(user.id)
     await update.effective_message.reply_text(
-        "💳 BUY / GET CREDITS\n"
-        f"Current Balance: {u.get('credits', 0)} credits\n"
-        f"• Free Referral: +{REFERRAL_BONUS} credits\n"
-        f"• Daily Bonus (/daily): +{DAILY_BONUS} credits\n"
-        f"• Coupon (/redeem <code>): Redeem active code\n"
-        "• Direct credit add ke liye Owner se contact karo."
+        "💳 CREDITS LOCKED / BUY CREDIT\n"
+        f"🆔 Your ID: {user.id}\n"
+        f"💳 Current Credits: {u.get('credits', 0)}\n\n"
+        "Bot use karne ke liye pehle Owner se credits lo.\n"
+        "Apna User ID bhej kar Owner se credit add karwao."
     )
 
 
@@ -517,8 +518,8 @@ async def credits_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u, _ = ensure_user(user.id)
     await update.effective_message.reply_text(
         f"💳 Your Credits: {u.get('credits', 0)}\n"
-        f"👥 Total Referrals: {u.get('referrals', 0)}\n"
-        f"🔍 Cost per Lookup: {LOOKUP_COST} credit"
+        f"🔍 Cost per Lookup: {LOOKUP_COST} credit\n"
+        "Owner jab credit dega tabhi tools kaam karenge."
     )
 
 
@@ -539,16 +540,10 @@ async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
     u, _ = ensure_user(user.id)
-    now_ts = int(time.time())
-    last_ts = int(u.get("last_daily", 0))
-    if now_ts - last_ts < 86400:
-        rem = 86400 - (now_ts - last_ts)
-        await update.effective_message.reply_text(f"⏳ Daily bonus already claimed. Next in {rem // 3600}h {(rem % 3600) // 60}m.")
-        return
-    u["credits"] = u.get("credits", 0) + DAILY_BONUS
-    u["last_daily"] = now_ts
-    save_db(db)
-    await update.effective_message.reply_text(f"🎉 Daily Bonus +{DAILY_BONUS} credits! Balance: {u['credits']}")
+    await update.effective_message.reply_text(
+        f"💳 Current Credits: {u.get('credits', 0)}\n"
+        "Auto free daily credit band hai — use karne ke liye Owner se credit lo."
+    )
 
 
 async def redeem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -598,7 +593,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /tginfo <id/@username> — Telegram profile report\n"
         "• /credits — Check credit balance\n"
         "• /referral — Get invite link\n"
-        "• /daily — Claim 24h bonus\n"
+        "• /daily — Check credit status\n"
         "• /redeem <code> — Redeem coupon\n"
         "• /ping — Bot latency\n"
         "• /help — Show commands\n\n"
@@ -624,8 +619,12 @@ async def run_paid_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, tool
 
     u, _ = ensure_user(user.id)
     if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
+        set_user_mode(user.id, None)
         await update.effective_message.reply_text(
-            f"❌ Insufficient Credits! Needed: {LOOKUP_COST}, Available: {u.get('credits', 0)}."
+            "🔒 **0 CREDITS — ACCESS LOCKED**\n\n"
+            f"🆔 Your ID: `{user.id}`\n"
+            f"💳 Available Credits: `{u.get('credits', 0)}` (Needed: `{LOOKUP_COST}`)\n\n"
+            "Jab Owner tumhe credits dega tab hi tum bot ke tools use kar paoge."
         )
         return
 
@@ -699,20 +698,32 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("🏠 MAIN MENU OPENED", reply_markup=main_reply_keyboard())
         return
 
-    # Working safe tools
+    # Paid/Credit-gated tools
     if text in ("🔍 TELEGRAM", "👤 SELECT USER"):
+        if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
+            await send_buy_credit_info(update, context)
+            return
         set_user_mode(user.id, "tg")
         await msg.reply_text("🔍 Target @username, User ID bhejo, ya user ka message forward karo.")
         return
     if text == "🌐 IP-INFO":
+        if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
+            await send_buy_credit_info(update, context)
+            return
         set_user_mode(user.id, "ip")
         await msg.reply_text("🌐 Public IP address bhejo (e.g. `8.8.8.8`).")
         return
     if text == "📮 PIN-CODE":
+        if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
+            await send_buy_credit_info(update, context)
+            return
         set_user_mode(user.id, "pin")
         await msg.reply_text("📮 6-digit PIN code bhejo (e.g. `452001`).")
         return
     if text == "🏦 IFSC":
+        if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
+            await send_buy_credit_info(update, context)
+            return
         set_user_mode(user.id, "ifsc")
         await msg.reply_text("🏦 11-digit IFSC code bhejo (e.g. `SBIN0000456`).")
         return
