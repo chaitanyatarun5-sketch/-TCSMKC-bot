@@ -38,7 +38,9 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 DEFAULT_GC_ID = os.environ.get("DEFAULT_GC_ID", "").strip()
 
-SUDO_LOCK_MESSAGE = "jab me kisi ko sudo du to vo hi bus use kr paye"
+SUDO_LOCK_MESSAGE = (
+    "ᴏʏᴇ ʙᴋʟ ᴛᴇʀᴇ ʙᴀᴀᴩ ᴋᴀ ʙᴏᴛ ɴᴀʜɪ ʜ ᴊᴀᴀ @ADARSHUU17 ᴋᴏ ʙᴀᴀᴩ ʙᴏʟ ᴋᴇ ᴀᴀ ᴡᴏ ᴅᴇɴɢᴇ ᴛᴇʀᴋᴏ ꜱᴜᴅᴏ"
+)
 
 
 def normalize_chat_ref(raw: str) -> str:
@@ -135,6 +137,7 @@ def load_db() -> dict:
         "observed_profiles": {},
         "saved_gcs": {},
         "gc_logs": {},
+        "gc_filters": {},
         "owner_state": {
             "active_gc": None,
             "last_gc": None,
@@ -150,6 +153,7 @@ def load_db() -> dict:
             if k not in data:
                 data[k] = v
         data.setdefault("sudo_users", [])
+        data.setdefault("gc_filters", {})
         data.setdefault("owner_state", {"active_gc": None, "last_gc": None, "live_mirror": True})
         data["owner_state"].setdefault("last_gc", None)
         return data
@@ -959,6 +963,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /redeem <code> — Redeem coupon\n"
         "• /ping — Bot latency\n"
         "• /help — Show commands\n\n"
+        "GC Filter Commands:\n"
+        "• /filter <keyword> <reply> — GC mein keyword filter set karna\n"
+        "• /delfilter <keyword> — GC se filter hatana\n"
+        "• /filters — GC ke sabhi filters dekhna\n\n"
         "Owner & GC Commands:\n"
         "• /addsudo <user_id>, /delsudo <user_id>, /sudos\n"
         "• /bak <message> — GC mein bot ke zariye message bhejna\n"
@@ -976,7 +984,125 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================================
-# 7. TOOL EXECUTION & TEXT ROUTER
+# 7. GC FILTER COMMANDS & TRIGGER HELPER
+# ==========================================
+def parse_filter_args(raw_text: str) -> tuple[str, str]:
+    body = raw_text.strip()
+    if "|" in body:
+        left, right = body.split("|", 1)
+        return left.strip().lower(), right.strip()
+    parts = body.split(maxsplit=1)
+    if len(parts) < 2:
+        return "", ""
+    return parts[0].strip().lower(), parts[1].strip()
+
+
+async def filter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+
+    if chat.type not in ("group", "supergroup"):
+        await msg.reply_text("⚠️ Ye command GC ke andar chalao: `/filter <keyword> <reply>`")
+        return
+
+    if not has_sudo(user.id):
+        await msg.reply_text(SUDO_LOCK_MESSAGE)
+        return
+
+    full_args_text = " ".join(context.args).strip() if context.args else ""
+    keyword, reply_text = parse_filter_args(full_args_text)
+    if not keyword or not reply_text:
+        await msg.reply_text("Usage: `/filter <keyword> <message>` ya `/filter <keyword> | <message>`")
+        return
+
+    cid_str = str(chat.id)
+    chat_filters = db.setdefault("gc_filters", {}).setdefault(cid_str, {})
+    chat_filters[keyword] = reply_text
+    save_db(db)
+    await msg.reply_text(f"✅ Filter set ho gaya!\n🔑 Keyword: `{keyword}`\n💬 Reply: {reply_text}")
+
+
+async def delfilter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+
+    if chat.type not in ("group", "supergroup"):
+        await msg.reply_text("⚠️ Ye command GC ke andar chalao: `/delfilter <keyword>`")
+        return
+
+    if not has_sudo(user.id):
+        await msg.reply_text(SUDO_LOCK_MESSAGE)
+        return
+
+    if not context.args:
+        await msg.reply_text("Usage: `/delfilter <keyword>`")
+        return
+
+    keyword = " ".join(context.args).strip().lower()
+    chat_filters = db.setdefault("gc_filters", {}).setdefault(str(chat.id), {})
+    if keyword in chat_filters:
+        del chat_filters[keyword]
+        save_db(db)
+        await msg.reply_text(f"🗑️ Filter `{keyword}` hata diya gaya.")
+    else:
+        await msg.reply_text(f"❌ `{keyword}` naam ka koi filter nahi mila.")
+
+
+async def filters_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+
+    if chat.type not in ("group", "supergroup"):
+        await msg.reply_text("⚠️ Ye command GC ke andar chalao: `/filters`")
+        return
+
+    if not has_sudo(user.id):
+        await msg.reply_text(SUDO_LOCK_MESSAGE)
+        return
+
+    chat_filters = db.get("gc_filters", {}).get(str(chat.id), {})
+    if not chat_filters:
+        await msg.reply_text("📭 Is GC mein abhi koi filter set nahi hai.")
+        return
+
+    lines = [f"🗂️ Active Filters ({chat.title or chat.id}):"]
+    for kw, rep in chat_filters.items():
+        lines.append(f"• `{kw}` -> {rep}")
+    await msg.reply_text("\n".join(lines))
+
+
+async def check_and_trigger_filters(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str):
+    msg = update.effective_message
+    chat = update.effective_chat
+    sender = update.effective_user
+    if not msg or not chat or not raw_text:
+        return
+
+    if sender and sender.id == OWNER_ID:
+        return
+
+    chat_filters = db.get("gc_filters", {}).get(str(chat.id), {})
+    if not chat_filters:
+        return
+
+    lower_msg = raw_text.lower()
+    for keyword, reply_text in chat_filters.items():
+        if keyword and keyword in lower_msg:
+            await msg.reply_text(reply_text)
+            break
+
+
+# ==========================================
+# 8. TOOL EXECUTION & TEXT ROUTER
 # ==========================================
 async def run_paid_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, tool_type: str, query_text: str):
     user = update.effective_user
@@ -1062,6 +1188,9 @@ async def handle_gc_incoming_message(update: Update, context: ContextTypes.DEFAU
 
     append_gc_log(chat.id, chat_title, sender_name, sender_id, summary_text)
 
+    if raw_text.strip():
+        await check_and_trigger_filters(update, context, raw_text.strip())
+
     if OWNER_ID and owner_state.get("live_mirror", True) and sender_id != OWNER_ID:
         try:
             await context.bot.send_message(
@@ -1104,9 +1233,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text in UNAVAILABLE_BUTTONS:
         set_user_mode(user.id, None)
-        await msg.reply_text(
-            "ᴏʏᴇ ʙᴋʟ ᴛᴇʀᴇ ʙᴀᴀᴩ ᴋᴀ ʙᴏᴛ ɴᴀʜɪ ʜ ᴊᴀᴀ @ADARSHUU17 ᴋᴏ ʙᴀᴀᴩ ʙᴏʟ ᴋᴇ ᴀᴀ ᴡᴏ ᴅᴇɴɢᴇ ᴛᴇʀᴋᴏ ꜱᴜᴅᴏ"
-        )
+        await msg.reply_text(SUDO_LOCK_MESSAGE)
         return
 
     if text == "📂 OPEN-OSINT-MENU":
@@ -1220,7 +1347,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================================
-# 8. OWNER & GC LIVE VIEW / CHAT COMMANDS
+# 9. OWNER & GC LIVE VIEW / CHAT COMMANDS
 # ==========================================
 async def addsudo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.id != OWNER_ID:
@@ -1749,7 +1876,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================================
-# 9. STARTUP (PYTHON 3.14 EVENT LOOP SAFE)
+# 10. STARTUP (PYTHON 3.14 EVENT LOOP SAFE)
 # ==========================================
 def main():
     start_health_server()
@@ -1774,6 +1901,10 @@ def main():
     app.add_handler(CommandHandler("numinfo", numinfo_cmd))
     app.add_handler(CommandHandler("whois", whois_cmd))
     app.add_handler(CommandHandler("qr", qr_cmd))
+
+    app.add_handler(CommandHandler("filter", filter_cmd))
+    app.add_handler(CommandHandler("delfilter", delfilter_cmd))
+    app.add_handler(CommandHandler("filters", filters_cmd))
 
     app.add_handler(CommandHandler("addsudo", addsudo_cmd))
     app.add_handler(CommandHandler("delsudo", delsudo_cmd))
