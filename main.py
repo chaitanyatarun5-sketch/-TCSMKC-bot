@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import os
+import socket
 import threading
 import time
 import urllib.error
@@ -8,6 +10,9 @@ import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import phonenumbers
+import qrcode
+from phonenumbers import carrier, geocoder, timezone as pn_timezone
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -31,14 +36,42 @@ from telegram.ext import (
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 
-FORCE_SUB_CHAT = os.environ.get("FORCE_SUB_CHANNEL", "").strip()
-if FORCE_SUB_CHAT and not FORCE_SUB_CHAT.startswith("@") and not FORCE_SUB_CHAT.lstrip("-").isdigit():
-    FORCE_SUB_CHAT = f"@{FORCE_SUB_CHAT}"
 
-FORCE_SUB_URL = os.environ.get(
-    "FORCE_SUB_URL",
-    f"https://t.me/{FORCE_SUB_CHAT.lstrip('@')}" if FORCE_SUB_CHAT.startswith("@") else "https://t.me/",
-)
+def normalize_chat_ref(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith("@") and not cleaned.lstrip("-").isdigit():
+        return f"@{cleaned}"
+    return cleaned
+
+
+def parse_force_sub_channels() -> list[tuple[str, str]]:
+    raw_multi = os.environ.get("FORCE_SUB_CHANNELS", "").strip()
+    raw_urls = os.environ.get("FORCE_SUB_URLS", "").strip()
+
+    if raw_multi:
+        chats = [normalize_chat_ref(x) for x in raw_multi.split(",") if normalize_chat_ref(x)]
+        urls = [u.strip() for u in raw_urls.split(",") if u.strip()]
+    else:
+        single_chat = normalize_chat_ref(os.environ.get("FORCE_SUB_CHANNEL", ""))
+        single_url = os.environ.get("FORCE_SUB_URL", "").strip()
+        chats = [single_chat] if single_chat else []
+        urls = [single_url] if single_url else []
+
+    result: list[tuple[str, str]] = []
+    for idx, chat_ref in enumerate(chats[:3]):
+        if idx < len(urls) and urls[idx]:
+            url = urls[idx]
+        elif chat_ref.startswith("@"):
+            url = f"https://t.me/{chat_ref.lstrip('@')}"
+        else:
+            url = "https://t.me/"
+        result.append((chat_ref, url))
+    return result
+
+
+FORCE_SUB_ITEMS = parse_force_sub_channels()
 
 DB_FILE = os.environ.get("DB_FILE", "auraa_bot_db.json")
 DEFAULT_CREDITS = int(os.environ.get("DEFAULT_CREDITS", "0"))  # Shuru mein 0 credits
@@ -46,6 +79,7 @@ REFERRAL_BONUS = int(os.environ.get("REFERRAL_BONUS", "0"))    # Bina owner ke f
 DAILY_BONUS = int(os.environ.get("DAILY_BONUS", "0"))          # Bina owner ke free credit nahi
 LOOKUP_COST = int(os.environ.get("LOOKUP_COST", "1"))
 AUTO_DELETE_SECONDS = 180  # 3 minutes
+START_TS = time.time()
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable.")
@@ -87,6 +121,12 @@ def load_db() -> dict:
         "users": {},
         "coupons": {},
         "observed_profiles": {},
+        "saved_gcs": {},
+        "gc_logs": {},
+        "owner_state": {
+            "active_gc": None,
+            "live_mirror": True,
+        },
     }
     if not os.path.exists(DB_FILE):
         return default_data
@@ -94,7 +134,9 @@ def load_db() -> dict:
         with open(DB_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         for k, v in default_data.items():
-            data.setdefault(k, v)
+            if k not in data:
+                data[k] = v
+        data.setdefault("owner_state", {"active_gc": None, "live_mirror": True})
         return data
     except Exception:
         return default_data
@@ -147,11 +189,53 @@ def set_user_mode(user_id: int, mode: str | None):
     save_db(db)
 
 
+def resolve_gc_target(raw_target: str) -> tuple[int | str | None, str]:
+    cleaned = raw_target.strip()
+    saved_gcs = db.setdefault("saved_gcs", {})
+
+    for cid_str, info in saved_gcs.items():
+        alias = (info.get("name") or "").strip().lower()
+        if alias and alias == cleaned.lower():
+            return int(cid_str), info.get("name") or cid_str
+
+    if cleaned.lstrip("-").isdigit():
+        cid = int(cleaned)
+        label = saved_gcs.get(str(cid), {}).get("name") or str(cid)
+        return cid, label
+
+    if cleaned.startswith("@") and len(cleaned) > 1:
+        return cleaned, cleaned
+
+    return None, cleaned
+
+
+def append_gc_log(chat_id: int, chat_title: str, sender_name: str, sender_id: int | None, text_content: str):
+    cid_str = str(chat_id)
+    logs = db.setdefault("gc_logs", {}).setdefault(cid_str, [])
+    logs.append({
+        "time": datetime.now().strftime("%H:%M:%S"),
+        "chat_title": chat_title,
+        "sender_name": sender_name,
+        "sender_id": sender_id,
+        "text": text_content,
+    })
+    if len(logs) > 30:
+        db["gc_logs"][cid_str] = logs[-30:]
+    save_db(db)
+
+
+def format_uptime(seconds: float) -> str:
+    sec = int(max(0, seconds))
+    hrs = sec // 3600
+    mins = (sec % 3600) // 60
+    rem_s = sec % 60
+    return f"{hrs}h {mins}m {rem_s}s"
+
+
 # ==========================================
 # 4. KEYBOARDS & MENUS (MAIN + PAGE 1 & 2)
 # ==========================================
 UNAVAILABLE_BUTTONS = {
-    "📱 NUMBER",
     "👨‍👩‍👧 AADHAR-FAM",
     "🪪 AADHAR-INFO",
     "🚗 VEHICLE-NUM",
@@ -169,10 +253,12 @@ UNAVAILABLE_BUTTONS = {
 
 
 def force_sub_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 JOIN CHANNEL", url=FORCE_SUB_URL)],
-        [InlineKeyboardButton("✅ VERIFY NOW", callback_data="verify_sub")],
-    ])
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, (chat_ref, url) in enumerate(FORCE_SUB_ITEMS, start=1):
+        label_name = chat_ref if chat_ref.startswith("@") else f"CHANNEL {idx}"
+        rows.append([InlineKeyboardButton(f"📢 JOIN {label_name}", url=url)])
+    rows.append([InlineKeyboardButton("✅ VERIFY NOW", callback_data="verify_sub")])
+    return InlineKeyboardMarkup(rows)
 
 
 def main_reply_keyboard() -> ReplyKeyboardMarkup:
@@ -182,6 +268,7 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton("📂 OPEN-OSINT-MENU")],
             [KeyboardButton("🎟️ COUPON"), KeyboardButton("🎁 REFER & EARN"), KeyboardButton("💳 BUY CREDIT")],
             [KeyboardButton("👤 MY-ACCOUNT-INFO")],
+            [KeyboardButton("🆔 MY ID"), KeyboardButton("⚡ QUICK TOOLS")],
         ],
         resize_keyboard=True,
     )
@@ -238,7 +325,7 @@ async def schedule_auto_delete(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
 
 
 # ==========================================
-# 5. SAFE LOOKUP HELPERS (TG / IP / PIN / IFSC)
+# 5. SAFE LOOKUP HELPERS (TG / UNAME / NUM / IP / PIN / IFSC / WHOIS)
 # ==========================================
 def estimate_tg_age(uid: int) -> str:
     if uid <= 0:
@@ -302,7 +389,7 @@ async def build_tg_report(update: Update, context: ContextTypes.DEFAULT_TYPE, qu
             elif getattr(origin, "chat", None):
                 target_chat = origin.chat
         elif query_text:
-            cleaned = query_text.strip()
+            cleaned = query_text.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "")
             target_arg = int(cleaned) if cleaned.lstrip("-").isdigit() else (cleaned if cleaned.startswith("@") else f"@{cleaned}")
             target_chat = await context.bot.get_chat(target_arg)
 
@@ -336,6 +423,45 @@ async def build_tg_report(update: Update, context: ContextTypes.DEFAULT_TYPE, qu
         f"📅 EST. ACCOUNT AGE : {age_est}\n"
         f"📝 SEEN NAMES : {names_hist_str}\n"
         f"🏷️ SEEN USERNAMES : {unames_hist_str}\n"
+        "╰──────────────────────────────────────╯\n"
+        "Result Auto-Delete in 3 Minutes"
+    )
+
+
+def build_number_report(raw_num: str) -> str:
+    cleaned = "".join(ch for ch in raw_num.strip() if ch.isdigit() or ch == "+")
+    if not cleaned:
+        return "❌ Valid phone number bhejo (e.g. `+919876543210` ya `9876543210`)."
+
+    if not cleaned.startswith("+") and len(cleaned) == 10 and cleaned[0] in "6789":
+        parse_input = f"+91{cleaned}"
+    elif not cleaned.startswith("+"):
+        parse_input = f"+{cleaned}"
+    else:
+        parse_input = cleaned
+
+    try:
+        parsed = phonenumbers.parse(parse_input, None)
+    except Exception:
+        return "❌ Number parse nahi ho saka. Country code ke saath try karo (e.g. `+919876543210`)."
+
+    valid_flag = "Yes" if phonenumbers.is_valid_number(parsed) else "Possible / Unverified"
+    region_name = geocoder.description_for_number(parsed, "en") or "Region/Country Level Only"
+    carrier_name = carrier.name_for_number(parsed, "en") or "Series/Operator Unlisted"
+    tz_list = pn_timezone.time_zones_for_number(parsed)
+    tz_str = ", ".join(tz_list) if tz_list else "N/A"
+    intl_fmt = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+
+    return (
+        "╭──────〔 📱 NUMBER SERIES REPORT 〕──────╮\n"
+        f"📞 NUMBER : {intl_fmt}\n"
+        f"🌍 REGION / COUNTRY : {region_name}\n"
+        f"📡 SERIES / CARRIER : {carrier_name}\n"
+        f"🕒 TIMEZONE(S) : {tz_str}\n"
+        f"✅ FORMAT STATUS : {valid_flag}\n"
+        "──────────────────────────────────────\n"
+        "Note: Exact live GPS / private details\n"
+        "public bot API se available nahi hain.\n"
         "╰──────────────────────────────────────╯\n"
         "Result Auto-Delete in 3 Minutes"
     )
@@ -404,17 +530,43 @@ async def build_ifsc_report(ifsc_str: str) -> str:
     )
 
 
-# ==========================================
-# 6. FORCE-SUB & USER COMMANDS
-# ==========================================
-async def is_user_subscribed(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    if not FORCE_SUB_CHAT or user_id == OWNER_ID:
-        return True
+async def build_whois_report(domain_raw: str) -> str:
+    domain = domain_raw.strip().lower().replace("https://", "").replace("http://", "").split("/")[0]
+    if not domain or "." not in domain:
+        return "❌ Valid domain bhejo (e.g. `example.com`)."
     try:
-        member = await context.bot.get_chat_member(chat_id=FORCE_SUB_CHAT, user_id=user_id)
-        return member.status in ("member", "administrator", "creator", "owner")
-    except TelegramError:
-        return False
+        resolved_ip = await asyncio.to_thread(socket.gethostbyname, domain)
+    except Exception:
+        resolved_ip = "Not resolved"
+    return (
+        "╭──────〔 🌍 DOMAIN / DNS REPORT 〕──────╮\n"
+        f"🔗 DOMAIN : {domain}\n"
+        f"🔹 RESOLVED IP : {resolved_ip}\n"
+        "╰──────────────────────────────────────╯\n"
+        "Result Auto-Delete in 3 Minutes"
+    )
+
+
+# ==========================================
+# 6. FORCE-SUB (3 CHANNELS) & USER COMMANDS
+# ==========================================
+async def get_missing_channels(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> list[str]:
+    if not FORCE_SUB_ITEMS or user_id == OWNER_ID:
+        return []
+    missing: list[str] = []
+    for idx, (chat_ref, _) in enumerate(FORCE_SUB_ITEMS, start=1):
+        try:
+            chat_arg = int(chat_ref) if chat_ref.lstrip("-").isdigit() else chat_ref
+            member = await context.bot.get_chat_member(chat_id=chat_arg, user_id=user_id)
+            if member.status not in ("member", "administrator", "creator", "owner"):
+                missing.append(chat_ref if chat_ref.startswith("@") else f"Channel {idx}")
+        except TelegramError:
+            missing.append(chat_ref if chat_ref.startswith("@") else f"Channel {idx}")
+    return missing
+
+
+async def is_user_subscribed(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    return len(await get_missing_channels(user_id, context)) == 0
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -431,9 +583,11 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_data, _ = ensure_user(sender.id, referrer_id=referrer_id)
     set_user_mode(sender.id, None)
 
-    if not await is_user_subscribed(sender.id, context):
+    missing = await get_missing_channels(sender.id, context)
+    if missing:
+        count_txt = f"{len(FORCE_SUB_ITEMS)} Channels" if len(FORCE_SUB_ITEMS) > 1 else "Channel"
         await update.effective_message.reply_text(
-            "⚠️ ACCESS LOCKED\n\nChannel join karo aur VERIFY NOW dabao.",
+            f"⚠️ ACCESS LOCKED\n\nBot use karne ke liye sabhi {count_txt} join karo aur VERIFY NOW dabao.",
             reply_markup=force_sub_keyboard(),
         )
         return
@@ -456,11 +610,102 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     ensure_user(user_id)
 
-    if await is_user_subscribed(user_id, context):
+    missing = await get_missing_channels(user_id, context)
+    if not missing:
         await query.answer("Verified!")
         await query.edit_message_text("✅ ACCESS GRANTED — /start ya niche ke buttons use karo.")
     else:
-        await query.answer("❌ Pehle channel join karo!", show_alert=True)
+        await query.answer(f"❌ Abhi join karna baaki hai: {', '.join(missing)}", show_alert=True)
+
+
+async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not user:
+        return
+
+    target_user = user
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        target_user = msg.reply_to_message.from_user
+
+    await msg.reply_text(
+        f"🆔 Target User ID: `{target_user.id}`\n"
+        f"👤 Name: {target_user.full_name}\n"
+        f"💬 Current Chat ID: `{chat.id if chat else 'N/A'}`"
+    )
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    u, _ = ensure_user(user.id)
+    state = db.get("owner_state", {})
+    await update.effective_message.reply_text(
+        "╭──────〔 ⚡ BOT STATUS 〕──────╮\n"
+        f"⏱️ Uptime : {format_uptime(time.time() - START_TS)}\n"
+        f"💳 Your Credits : {u.get('credits', 0)}\n"
+        f"🔄 Active Mode : {u.get('pending_mode') or 'None'}\n"
+        f"🔔 GC Mirror : {'ON' if state.get('live_mirror', True) else 'OFF'}\n"
+        f"💬 Active GC : {state.get('active_gc') or 'None'}\n"
+        "╰──────────────────────────────╯"
+    )
+
+
+async def clearmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    set_user_mode(user.id, None)
+    await update.effective_message.reply_text("🧹 Pending input mode cleared.", reply_markup=main_reply_keyboard())
+
+
+async def seen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    if not await is_user_subscribed(user.id, context):
+        await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /seen <user_id or @username>")
+        return
+
+    raw = context.args[0].strip()
+    key = None
+    if raw.lstrip("-").isdigit():
+        key = str(int(raw))
+    else:
+        uname = raw.lower() if raw.startswith("@") else f"@{raw.lower()}"
+        for uid_k, info in db.get("observed_profiles", {}).items():
+            known_u = [x.lower() for x in info.get("usernames", [])]
+            if uname in known_u:
+                key = uid_k
+                break
+
+    if not key or key not in db.get("observed_profiles", {}):
+        await update.effective_message.reply_text("❌ Is target ka koi saved observation record nahi mila.")
+        return
+
+    rec = db["observed_profiles"][key]
+    names = " → ".join(rec.get("names", [])) or "None"
+    unames = " → ".join(rec.get("usernames", [])) or "None"
+    await update.effective_message.reply_text(
+        f"🔎 **Observed Record (`{key}`)**\n"
+        f"🕒 Last Seen: {rec.get('last_seen', 'N/A')}\n"
+        f"📝 Names: {names}\n"
+        f"🏷️ Usernames: {unames}"
+    )
+
+
+async def uname_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /uname <@username>")
+        return
+    raw = context.args[0].strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "")
+    target = raw if raw.startswith("@") else f"@{raw}"
+    await run_paid_tool(update, context, "tg", target)
 
 
 async def send_account_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -513,7 +758,7 @@ async def credits_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         return
     if not await is_user_subscribed(user.id, context):
-        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
     u, _ = ensure_user(user.id)
     await update.effective_message.reply_text(
@@ -527,7 +772,7 @@ async def referral_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user:
         return
     if not await is_user_subscribed(update.effective_user.id, context):
-        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
     await send_referral_info(update, context)
 
@@ -537,7 +782,7 @@ async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         return
     if not await is_user_subscribed(user.id, context):
-        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
     u, _ = ensure_user(user.id)
     await update.effective_message.reply_text(
@@ -551,7 +796,7 @@ async def redeem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         return
     if not await is_user_subscribed(user.id, context):
-        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
     if not context.args:
         set_user_mode(user.id, "coupon")
@@ -586,11 +831,51 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await m.edit_text(f"🏓 Pong: {ms:.1f} ms")
 
 
+async def qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    if not await is_user_subscribed(user.id, context):
+        await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /qr <text or link>")
+        return
+    payload = " ".join(context.args).strip()
+    img = qrcode.make(payload)
+    bio = io.BytesIO()
+    img.save(bio, format="PNG")
+    bio.seek(0)
+    await update.effective_message.reply_photo(photo=bio, caption=f"🔳 QR Code generated for:\n`{payload[:200]}`")
+
+
+async def whois_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /whois <domain>")
+        return
+    await run_paid_tool(update, context, "whois", " ".join(context.args))
+
+
+async def numinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /numinfo <number>")
+        return
+    await run_paid_tool(update, context, "num", " ".join(context.args))
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "📖 Available Commands\n"
         "• /start — Start & main menu\n"
+        "• /id — Apna ya reply kiye user ka ID\n"
+        "• /status — Bot & credit status\n"
+        "• /clearmode — Pending mode reset\n"
+        "• /seen <id/@username> — Saved profile observation\n"
+        "• /uname <@username> — Username profile/ID lookup\n"
         "• /tginfo <id/@username> — Telegram profile report\n"
+        "• /numinfo <number> — Number region/series/timezone info\n"
+        "• /whois <domain> — Domain DNS/IP info\n"
+        "• /qr <text/url> — Generate QR code image\n"
         "• /credits — Check credit balance\n"
         "• /referral — Get invite link\n"
         "• /daily — Check credit status\n"
@@ -599,10 +884,28 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /help — Show commands\n\n"
         "Owner Commands:\n"
         "• /addcredit <user_id> <amount>\n"
+        "• /removecredit <user_id> <amount>\n"
+        "• /resetcredit <user_id>\n"
+        "• /users — List users & credits\n"
         "• /addcoupon <CODE> <credits> <max_uses>\n"
+        "• /delcoupon <CODE>\n"
+        "• /backup — Download JSON database\n"
         "• /send <chat_id/@username> <message> (or reply /send <message>)\n"
         "• /broadcast <message>\n"
-        "• /stats"
+        "• /stats\n\n"
+        "GC Live View & Chat Commands (Owner):\n"
+        "• /gcid — Current chat/GC ki ID nikalne ke liye\n"
+        "• /addgc <gc_id> <name> — GC save karne ke liye\n"
+        "• /delgc <gc_id_or_name> — Saved GC hatane ke liye\n"
+        "• /gcs — Saved GCs ki list dekhne ke liye\n"
+        "• /gclog <gc_id_or_name> [count] — GC ki recent chat dekhne ke liye\n"
+        "• /gcchat <gc_id_or_name> — GC mein live baat karne ka mode on\n"
+        "• /gcstop — GC chat mode band karne ke liye\n"
+        "• /gcmirror <on/off> — GC messages DM mein live aana on/off\n"
+        "• /gcoff — GC chat mode + live mirror dono ek saath off\n"
+        "• /gcon — Live mirror on (aur option ho toh GC select)\n"
+        "• /gcsend <gc_id_or_name> <message> — Direct ek msg GC mein bhejne ke liye\n"
+        "• /gcall <message> — Sabhi saved GCs mein msg bhejne ke liye"
     )
 
 
@@ -614,7 +917,7 @@ async def run_paid_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, tool
     if not user:
         return
     if not await is_user_subscribed(user.id, context):
-        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
+        await update.effective_message.reply_text("⚠️ Pehle sabhi channels join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
 
     u, _ = ensure_user(user.id)
@@ -630,12 +933,16 @@ async def run_paid_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, tool
 
     if tool_type == "tg":
         report = await build_tg_report(update, context, query_text)
+    elif tool_type == "num":
+        report = build_number_report(query_text)
     elif tool_type == "ip":
         report = await build_ip_report(query_text)
     elif tool_type == "pin":
         report = await build_pincode_report(query_text)
     elif tool_type == "ifsc":
         report = await build_ifsc_report(query_text)
+    elif tool_type == "whois":
+        report = await build_whois_report(query_text)
     else:
         report = "❌ Unknown tool."
 
@@ -657,14 +964,63 @@ async def tginfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await run_paid_tool(update, context, "tg", q)
 
 
+async def handle_gc_incoming_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    sender = update.effective_user
+    if not msg or not chat or chat.type not in ("group", "supergroup"):
+        return
+
+    raw_text = msg.text or msg.caption or ""
+    if raw_text.startswith("/"):
+        return
+
+    sender_name = sender.full_name if sender else "Unknown"
+    sender_id = sender.id if sender else None
+    chat_title = chat.title or str(chat.id)
+    summary_text = raw_text.strip() if raw_text.strip() else "[Media / Sticker / Attachment]"
+
+    saved_gcs = db.setdefault("saved_gcs", {})
+    cid_str = str(chat.id)
+    if cid_str not in saved_gcs:
+        saved_gcs[cid_str] = {
+            "name": chat_title,
+            "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    append_gc_log(chat.id, chat_title, sender_name, sender_id, summary_text)
+
+    owner_state = db.setdefault("owner_state", {"active_gc": None, "live_mirror": True})
+    if OWNER_ID and owner_state.get("live_mirror", True) and sender_id != OWNER_ID:
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(
+                    f"💬 **GC CHAT** › `{chat_title}` (`{chat.id}`)\n"
+                    f"👤 **{sender_name}** (`{sender_id}`):\n"
+                    f"{summary_text}"
+                ),
+            )
+        except Exception:
+            pass
+
+
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
+    chat = update.effective_chat
     user = update.effective_user
-    if not msg or not user or msg.chat.type != "private":
+    if not msg or not chat or not user:
+        return
+
+    if chat.type in ("group", "supergroup"):
+        await handle_gc_incoming_message(update, context)
+        return
+
+    if chat.type != "private":
         return
 
     if not await is_user_subscribed(user.id, context):
-        await msg.reply_text("⚠️ Channel join karo aur VERIFY NOW dabao.", reply_markup=force_sub_keyboard())
+        await msg.reply_text("⚠️ Pehle sabhi channels join karo aur VERIFY NOW dabao.", reply_markup=force_sub_keyboard())
         return
 
     text = (msg.text or "").strip()
@@ -698,6 +1054,23 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("🏠 MAIN MENU OPENED", reply_markup=main_reply_keyboard())
         return
 
+    # Bottom menu quick actions
+    if text == "🆔 MY ID":
+        await id_cmd(update, context)
+        return
+    if text == "⚡ QUICK TOOLS":
+        await msg.reply_text(
+            "⚡ **QUICK COMMANDS**\n"
+            "• `/id` — ID check\n"
+            "• `/status` — Bot & credit status\n"
+            "• `/seen <id/@user>` — Observed profile history\n"
+            "• `/uname <@user>` — Username profile/ID lookup\n"
+            "• `/whois <domain>` — Domain DNS/IP\n"
+            "• `/qr <text>` — QR code image\n"
+            "• `/clearmode` — Reset active input mode"
+        )
+        return
+
     # Paid/Credit-gated tools
     if text in ("🔍 TELEGRAM", "👤 SELECT USER"):
         if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
@@ -705,6 +1078,13 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         set_user_mode(user.id, "tg")
         await msg.reply_text("🔍 Target @username, User ID bhejo, ya user ka message forward karo.")
+        return
+    if text == "📱 NUMBER":
+        if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
+            await send_buy_credit_info(update, context)
+            return
+        set_user_mode(user.id, "num")
+        await msg.reply_text("📱 Phone number bhejo (e.g. `+919876543210` ya `9876543210`).")
         return
     if text == "🌐 IP-INFO":
         if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
@@ -749,18 +1129,227 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.args = [text]
         await redeem_cmd(update, context)
         return
-    if mode in ("tg", "ip", "pin", "ifsc"):
+    if mode in ("tg", "num", "ip", "pin", "ifsc", "whois"):
         await run_paid_tool(update, context, mode, text)
         return
 
     # Direct forwarded message / @username / numeric ID
     if msg.forward_origin or (text.startswith("@") and len(text) > 1) or text.lstrip("-").isdigit():
         await run_paid_tool(update, context, "tg", text)
+        return
+
+    # Owner active GC chat mode: send normal text directly to selected GC
+    if user.id == OWNER_ID and text:
+        active_gc = db.get("owner_state", {}).get("active_gc")
+        if active_gc is not None:
+            try:
+                await context.bot.send_message(chat_id=int(active_gc), text=text)
+                gc_label = db.get("saved_gcs", {}).get(str(active_gc), {}).get("name") or str(active_gc)
+                append_gc_log(int(active_gc), gc_label, "OWNER (Bot)", OWNER_ID, text)
+                await msg.reply_text(f"📤 Sent to **{gc_label}**: {text}")
+            except Exception as e:
+                await msg.reply_text(f"❌ GC send error: {e}")
 
 
 # ==========================================
-# 8. OWNER COMMANDS
+# 8. OWNER & GC LIVE VIEW / CHAT COMMANDS
 # ==========================================
+async def gcid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not chat:
+        return
+    await update.effective_message.reply_text(
+        f"💬 Chat Title: {chat.title or 'Private Chat'}\n"
+        f"🆔 Chat ID: `{chat.id}`\n"
+        f"📌 Type: {chat.type}"
+    )
+
+
+async def addgc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if len(context.args) < 1 or not context.args[0].lstrip("-").isdigit():
+        await update.effective_message.reply_text("Usage: /addgc <gc_id> [name]")
+        return
+    cid_str = str(int(context.args[0]))
+    gc_name = " ".join(context.args[1:]).strip() or f"GC_{cid_str}"
+    db.setdefault("saved_gcs", {})[cid_str] = {
+        "name": gc_name,
+        "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_db(db)
+    await update.effective_message.reply_text(f"✅ Saved GC: `{gc_name}` (`{cid_str}`)")
+
+
+async def delgc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /delgc <gc_id_or_name>")
+        return
+    target, _ = resolve_gc_target(" ".join(context.args))
+    saved_gcs = db.setdefault("saved_gcs", {})
+    key = str(target) if target is not None else " ".join(context.args).strip()
+    if key in saved_gcs:
+        del saved_gcs[key]
+        save_db(db)
+        await update.effective_message.reply_text(f"🗑️ Removed GC `{key}`.")
+    else:
+        await update.effective_message.reply_text("❌ Saved GC nahi mila.")
+
+
+async def gcs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    saved_gcs = db.get("saved_gcs", {})
+    if not saved_gcs:
+        await update.effective_message.reply_text("📭 Koi GC save nahi hai. Use `/addgc <gc_id> <name>`.")
+        return
+    active_gc = str(db.get("owner_state", {}).get("active_gc") or "")
+    lines = ["📋 **Saved Group Chats:**"]
+    for cid_str, info in saved_gcs.items():
+        mark = " 🟢 [ACTIVE CHAT]" if cid_str == active_gc else ""
+        lines.append(f"• `{info.get('name', 'GC')}` → `{cid_str}`{mark}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def gclog_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /gclog <gc_id_or_name> [count]")
+        return
+    limit = 15
+    target_raw = context.args[0]
+    if len(context.args) >= 2 and context.args[1].isdigit():
+        limit = max(1, min(30, int(context.args[1])))
+
+    target_chat, label = resolve_gc_target(target_raw)
+    if target_chat is None:
+        await update.effective_message.reply_text("❌ Valid GC ID ya saved GC name do.")
+        return
+
+    logs = db.get("gc_logs", {}).get(str(target_chat), [])
+    if not logs:
+        await update.effective_message.reply_text(f"📭 `{label}` ke liye abhi koi chat log record nahi hai.")
+        return
+
+    recent = logs[-limit:]
+    lines = [f"📜 **Recent Chat — {label}** (`{target_chat}`):"]
+    for item in recent:
+        lines.append(f"[{item['time']}] **{item['sender_name']}**: {item['text']}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def gcchat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /gcchat <gc_id_or_name>")
+        return
+    target_chat, label = resolve_gc_target(" ".join(context.args))
+    if target_chat is None or not str(target_chat).lstrip("-").isdigit():
+        await update.effective_message.reply_text("❌ Valid numeric GC ID ya saved GC name do.")
+        return
+    gc_id_int = int(target_chat)
+    db.setdefault("owner_state", {})["active_gc"] = gc_id_int
+    save_db(db)
+    await update.effective_message.reply_text(
+        f"🟢 **GC Chat Mode ON** → **{label}** (`{gc_id_int}`)\n"
+        "Ab tum yahan jo bhi normal message likhoge, seedha GC mein jayega.\n"
+        "Band karne ke liye `/gcstop` ya `/gcoff` likho."
+    )
+
+
+async def gcstop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    db.setdefault("owner_state", {})["active_gc"] = None
+    save_db(db)
+    await update.effective_message.reply_text("🔴 **GC Chat Mode OFF.**")
+
+
+async def gcmirror_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args or context.args[0].lower() not in ("on", "off"):
+        await update.effective_message.reply_text("Usage: /gcmirror <on|off>")
+        return
+    enabled = context.args[0].lower() == "on"
+    db.setdefault("owner_state", {})["live_mirror"] = enabled
+    save_db(db)
+    await update.effective_message.reply_text(f"🔔 Live GC Mirror: **{'ON' if enabled else 'OFF'}**")
+
+
+async def gcoff_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    state = db.setdefault("owner_state", {})
+    state["active_gc"] = None
+    state["live_mirror"] = False
+    save_db(db)
+    await update.effective_message.reply_text("🛑 **All GC Features OFF** (GC Chat Mode + Live Mirror dono band).")
+
+
+async def gcon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    state = db.setdefault("owner_state", {})
+    state["live_mirror"] = True
+    extra = ""
+    if context.args:
+        target_chat, label = resolve_gc_target(" ".join(context.args))
+        if target_chat is not None and str(target_chat).lstrip("-").isdigit():
+            state["active_gc"] = int(target_chat)
+            extra = f"\n🟢 Active GC set to **{label}** (`{int(target_chat)}`)."
+    save_db(db)
+    await update.effective_message.reply_text(f"🟢 **Live GC Mirror ON.**{extra}")
+
+
+async def gcsend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    msg = update.effective_message
+    if len(context.args) < 2:
+        await msg.reply_text("Usage: /gcsend <gc_id_or_name> <message>")
+        return
+    target_chat, label = resolve_gc_target(context.args[0])
+    if target_chat is None:
+        await msg.reply_text("❌ Valid GC ID ya saved GC name do.")
+        return
+    text_to_send = " ".join(context.args[1:])
+    try:
+        sent = await context.bot.send_message(chat_id=target_chat, text=text_to_send)
+        append_gc_log(int(sent.chat_id), label, "OWNER (Bot)", OWNER_ID, text_to_send)
+        await msg.reply_text(f"✅ Sent to {label} (`{sent.chat_id}`)")
+    except Exception as e:
+        await msg.reply_text(f"❌ Failed to send in {label}: {e}")
+
+
+async def gcall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /gcall <message>")
+        return
+    saved_gcs = db.get("saved_gcs", {})
+    if not saved_gcs:
+        await update.effective_message.reply_text("📭 Koi saved GC nahi hai.")
+        return
+    msg_text = " ".join(context.args)
+    sent_ok = sent_fail = 0
+    st = await update.effective_message.reply_text(f"📣 Sending to {len(saved_gcs)} saved GCs...")
+    for cid_str, info in list(saved_gcs.items()):
+        try:
+            await context.bot.send_message(chat_id=int(cid_str), text=msg_text)
+            append_gc_log(int(cid_str), info.get("name") or cid_str, "OWNER (Bot)", OWNER_ID, msg_text)
+            sent_ok += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            sent_fail += 1
+    await st.edit_text(f"✅ GC Broadcast done. Sent: {sent_ok} | Failed: {sent_fail}")
+
+
 async def addcredit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.id != OWNER_ID:
         return
@@ -772,6 +1361,76 @@ async def addcredit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u["credits"] = u.get("credits", 0) + amt
     save_db(db)
     await update.effective_message.reply_text(f"✅ Added {amt} credits to {uid}. Balance: {u['credits']}")
+
+
+async def removecredit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if len(context.args) < 2 or not context.args[0].lstrip("-").isdigit() or not context.args[1].lstrip("-").isdigit():
+        await update.effective_message.reply_text("Usage: /removecredit <user_id> <amount>")
+        return
+    uid, amt = int(context.args[0]), int(context.args[1])
+    u, _ = ensure_user(uid)
+    u["credits"] = max(0, u.get("credits", 0) - abs(amt))
+    save_db(db)
+    await update.effective_message.reply_text(f"➖ Removed {abs(amt)} credits from {uid}. Balance: {u['credits']}")
+
+
+async def resetcredit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await update.effective_message.reply_text("Usage: /resetcredit <user_id>")
+        return
+    uid = int(context.args[0])
+    u, _ = ensure_user(uid)
+    u["credits"] = 0
+    save_db(db)
+    await update.effective_message.reply_text(f"🔄 Reset {uid} credits to 0.")
+
+
+async def delcoupon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /delcoupon <CODE>")
+        return
+    code = context.args[0].strip().upper()
+    coupons = db.setdefault("coupons", {})
+    if code in coupons:
+        del coupons[code]
+        save_db(db)
+        await update.effective_message.reply_text(f"🗑️ Deleted coupon `{code}`.")
+    else:
+        await update.effective_message.reply_text("❌ Coupon nahi mila.")
+
+
+async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    save_db(db)
+    if os.path.exists(DB_FILE):
+        with open(DB_FILE, "rb") as f:
+            await update.effective_message.reply_document(
+                document=f,
+                filename=DB_FILE,
+                caption="💾 Database Backup",
+            )
+    else:
+        await update.effective_message.reply_text("❌ DB file nahi mili.")
+
+
+async def users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    users = db.get("users", {})
+    if not users:
+        await update.effective_message.reply_text("📭 Koi user registered nahi hai.")
+        return
+    lines = [f"👥 **Registered Users ({len(users)}):**"]
+    for uid_str, u_data in list(users.items())[:25]:
+        lines.append(f"• `{uid_str}` → {u_data.get('credits', 0)} credits")
+    await update.effective_message.reply_text("\n".join(lines))
 
 
 async def addcoupon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -831,7 +1490,8 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.id != OWNER_ID:
         return
     await update.effective_message.reply_text(
-        f"📊 Users: {len(db.get('users', {}))} | Coupons: {len(db.get('coupons', {}))} | Profiles: {len(db.get('observed_profiles', {}))}"
+        f"📊 Users: {len(db.get('users', {}))} | Coupons: {len(db.get('coupons', {}))} | "
+        f"Saved GCs: {len(db.get('saved_gcs', {}))} | Profiles: {len(db.get('observed_profiles', {}))}"
     )
 
 
@@ -846,6 +1506,11 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("id", id_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("clearmode", clearmode_cmd))
+    app.add_handler(CommandHandler("seen", seen_cmd))
+    app.add_handler(CommandHandler("uname", uname_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("ping", ping_cmd))
     app.add_handler(CommandHandler("credits", credits_cmd))
@@ -853,8 +1518,29 @@ def main():
     app.add_handler(CommandHandler("daily", daily_cmd))
     app.add_handler(CommandHandler("redeem", redeem_cmd))
     app.add_handler(CommandHandler("tginfo", tginfo_cmd))
+    app.add_handler(CommandHandler("numinfo", numinfo_cmd))
+    app.add_handler(CommandHandler("whois", whois_cmd))
+    app.add_handler(CommandHandler("qr", qr_cmd))
+
+    app.add_handler(CommandHandler("gcid", gcid_cmd))
+    app.add_handler(CommandHandler("addgc", addgc_cmd))
+    app.add_handler(CommandHandler("delgc", delgc_cmd))
+    app.add_handler(CommandHandler("gcs", gcs_cmd))
+    app.add_handler(CommandHandler("gclog", gclog_cmd))
+    app.add_handler(CommandHandler("gcchat", gcchat_cmd))
+    app.add_handler(CommandHandler("gcstop", gcstop_cmd))
+    app.add_handler(CommandHandler("gcmirror", gcmirror_cmd))
+    app.add_handler(CommandHandler("gcoff", gcoff_cmd))
+    app.add_handler(CommandHandler("gcon", gcon_cmd))
+    app.add_handler(CommandHandler("gcsend", gcsend_cmd))
+    app.add_handler(CommandHandler("gcall", gcall_cmd))
 
     app.add_handler(CommandHandler("addcredit", addcredit_cmd))
+    app.add_handler(CommandHandler("removecredit", removecredit_cmd))
+    app.add_handler(CommandHandler("resetcredit", resetcredit_cmd))
+    app.add_handler(CommandHandler("delcoupon", delcoupon_cmd))
+    app.add_handler(CommandHandler("backup", backup_cmd))
+    app.add_handler(CommandHandler("users", users_cmd))
     app.add_handler(CommandHandler("addcoupon", addcoupon_cmd))
     app.add_handler(CommandHandler("send", send_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
