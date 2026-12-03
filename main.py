@@ -1,508 +1,785 @@
-import os
-import re
-import json
 import asyncio
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime
-from telethon import TelegramClient, events, Button
-from telethon.sessions import StringSession
-from telethon.tl.types import PeerUser
-from telethon.tl.functions.channels import GetParticipantRequest
-from telethon.errors import UserNotParticipantError
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
+from telegram.error import TelegramError
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 # ==========================================
-# CONFIGURATION (ENV VARIABLES SE SET KAREIN)
+# 1. CONFIGURATION & ENV VARIABLES
 # ==========================================
-API_ID = int(os.environ.get("API_ID", "39105091"))
-API_HASH = os.environ.get("API_HASH", "257594e70a9926b6bb44644e17be94a9")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "PASTE_YOUR_NEW_BOT_TOKEN_HERE")
-OWNER_ID = int(os.environ.get("OWNER_ID", "9239452757"))
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 
-# Force-Subscribe Channel Settings (Bot ko is channel mein Admin banana zaroori hai)
-FORCE_CHANNEL = os.environ.get("FORCE_CHANNEL", "@YourChannelUsername")
-FORCE_CHANNEL_URL = os.environ.get("FORCE_CHANNEL_URL", "https://t.me/YourChannelUsername")
+FORCE_SUB_CHAT = os.environ.get("FORCE_SUB_CHANNEL", "").strip()
+if FORCE_SUB_CHAT and not FORCE_SUB_CHAT.startswith("@") and not FORCE_SUB_CHAT.lstrip("-").isdigit():
+    FORCE_SUB_CHAT = f"@{FORCE_SUB_CHAT}"
 
-BOT_TITLE = "AURAA OSINT BOT"
-DB_FILE = "auraa_bot_db.json"
+FORCE_SUB_URL = os.environ.get(
+    "FORCE_SUB_URL",
+    f"https://t.me/{FORCE_SUB_CHAT.lstrip('@')}" if FORCE_SUB_CHAT.startswith("@") else "https://t.me/",
+)
 
-bot = TelegramClient(StringSession(), API_ID, API_HASH)
+DB_FILE = os.environ.get("DB_FILE", "auraa_bot_db.json")
+DEFAULT_CREDITS = int(os.environ.get("DEFAULT_CREDITS", "5"))
+REFERRAL_BONUS = int(os.environ.get("REFERRAL_BONUS", "2"))
+DAILY_BONUS = int(os.environ.get("DAILY_BONUS", "2"))
+LOOKUP_COST = int(os.environ.get("LOOKUP_COST", "1"))
+AUTO_DELETE_SECONDS = 180  # 3 minutes
+
+if not BOT_TOKEN:
+    raise RuntimeError("Missing BOT_TOKEN environment variable.")
 
 
 # ==========================================
-# DATABASE (USERS, VERIFICATION, CREDITS, COUPONS)
+# 2. RENDER HEALTH SERVER (DUMMY HTTP)
 # ==========================================
-def load_db():
-    if os.path.exists(DB_FILE):
-        try:
-            with open(DB_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-    return {
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK - Bot is running")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+
+# ==========================================
+# 3. JSON DATABASE HELPERS
+# ==========================================
+db_lock = threading.Lock()
+
+
+def load_db() -> dict:
+    default_data = {
         "users": {},
-        "coupons": {
-            "AURAA5": {"credits": 5.0, "used_by": []},
-            "WELCOME2": {"credits": 2.0, "used_by": []},
-        },
+        "coupons": {},
+        "observed_profiles": {},
     }
-
-
-def save_db(data):
+    if not os.path.exists(DB_FILE):
+        return default_data
     try:
-        with open(DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"DB Save Error: {e}", flush=True)
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in default_data.items():
+            data.setdefault(k, v)
+        return data
+    except Exception:
+        return default_data
+
+
+def save_db(data: dict):
+    with db_lock:
+        tmp_file = f"{DB_FILE}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_file, DB_FILE)
 
 
 db = load_db()
-pending_mode = {}  # uid -> "number" | "telegram" | "coupon"
 
 
-def get_user(uid: int, name: str = "User", username: str = ""):
-    key = str(uid)
+def ensure_user(user_id: int, referrer_id: int | None = None) -> tuple[dict, bool]:
+    uid_str = str(user_id)
     users = db.setdefault("users", {})
-    if key not in users:
-        users[key] = {
-            "name": name,
-            "username": username,
-            "verified": False,
-            "bonus_claimed": False,
-            "credits": 0.0,
+    is_new = uid_str not in users
+
+    if is_new:
+        users[uid_str] = {
+            "credits": DEFAULT_CREDITS,
             "referrals": 0,
             "referred_by": None,
-            "joined_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
+            "claimed_coupons": [],
+            "last_daily": 0,
+            "pending_mode": None,
+            "joined_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if referrer_id and referrer_id != user_id:
+            ref_str = str(referrer_id)
+            if ref_str in users:
+                users[uid_str]["referred_by"] = referrer_id
+                users[ref_str]["credits"] = users[ref_str].get("credits", 0) + REFERRAL_BONUS
+                users[ref_str]["referrals"] = users[ref_str].get("referrals", 0) + 1
+
         save_db(db)
     else:
-        users[key]["name"] = name or users[key].get("name", "User")
-        users[key]["username"] = username
-    return users[key]
+        users[uid_str].setdefault("pending_mode", None)
+
+    return users[uid_str], is_new
+
+
+def set_user_mode(user_id: int, mode: str | None):
+    u, _ = ensure_user(user_id)
+    u["pending_mode"] = mode
+    save_db(db)
 
 
 # ==========================================
-# FORCE-SUBSCRIBE CHECK
+# 4. KEYBOARDS & MENUS (ALL BUTTONS UI)
 # ==========================================
-async def is_user_joined(uid: int) -> bool:
-    if uid == OWNER_ID:
-        return True
-    if not FORCE_CHANNEL or "YourChannelUsername" in FORCE_CHANNEL:
-        # Agar channel abhi set nahi kiya hai toh bypass rakha hai taaki bot atak na jaye
-        return True
-    try:
-        ch = int(FORCE_CHANNEL) if FORCE_CHANNEL.lstrip("-").isdigit() else FORCE_CHANNEL
-        await bot(GetParticipantRequest(ch, uid))
-        return True
-    except UserNotParticipantError:
-        return False
-    except Exception:
-        return False
+UNAVAILABLE_BUTTONS = {
+    "📱 NUMBER",
+    "👨‍👩‍👧 AADHAR-FAM",
+    "🪪 AADHAR-INFO",
+    "🚗 VEHICLE-NUM",
+    "🚘 VEHICLE-INFO",
+    "🗂️ LEAK-OSINT",
+    "🗳️ VOTER-INFO",
+    "📄 MOBILE-RC",
+    "💸 UPI-INFO",
+    "🔥 LPG-INFO",
+    "🌐 PAK-INFO",
+    "🚦 CHALLAN",
+    "📲 IMEI",
+    "🍚 RATION",
+}
 
 
-def force_sub_buttons():
-    return [
-        [Button.url("📣 CHANNEL 1", FORCE_CHANNEL_URL)],
-        [Button.inline("✅ VERIFY NOW", b"verify_join")],
-    ]
+def force_sub_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 JOIN CHANNEL", url=FORCE_SUB_URL)],
+        [InlineKeyboardButton("✅ VERIFY NOW", callback_data="verify_sub")],
+    ])
 
 
-def force_sub_text():
-    return (
-        "⚠️ **YOU DON'T HAVE ACCESS TO THIS BOT**\n\n"
-        "📌 **To Unlock All Features:**\n"
-        "➡️ **JOIN ALL REQUIRED CHANNELS**\n"
-        "➡️ **CLICK ON VERIFY ✅**"
+def main_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("🔍 TELEGRAM"), KeyboardButton("📱 NUMBER"), KeyboardButton("👤 SELECT USER")],
+            [KeyboardButton("📂 OPEN-OSINT-MENU")],
+            [KeyboardButton("🎟️ COUPON"), KeyboardButton("🎁 REFER & EARN"), KeyboardButton("💳 BUY CREDIT")],
+            [KeyboardButton("👤 MY-ACCOUNT-INFO")],
+        ],
+        resize_keyboard=True,
     )
 
 
-# ==========================================
-# KEYBOARDS & AUTO-DELETE
-# ==========================================
-def reply_menu():
-    return [
-        [Button.text("TELEGRAM", resize=True), Button.text("NUMBER", resize=True), Button.text("SELECT USER", resize=True)],
-        [Button.text("OPEN-OSINT-MENU", resize=True)],
-        [Button.text("COUPON", resize=True), Button.text("REFER & EARN", resize=True), Button.text("BUY CREDIT", resize=True)],
-        [Button.text("MY-ACCOUNT-INFO", resize=True)],
-    ]
+def page1_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("🔍 TELEGRAM"), KeyboardButton("📱 NUMBER"), KeyboardButton("👨‍👩‍👧 AADHAR-FAM")],
+            [KeyboardButton("🪪 AADHAR-INFO"), KeyboardButton("🚗 VEHICLE-NUM"), KeyboardButton("🚘 VEHICLE-INFO")],
+            [KeyboardButton("🌐 IP-INFO"), KeyboardButton("📮 PIN-CODE"), KeyboardButton("🏦 IFSC")],
+            [KeyboardButton("🔄 SWITCH-PAGE 2"), KeyboardButton("🏠 MAIN MENU")],
+        ],
+        resize_keyboard=True,
+    )
 
 
-def inline_menu():
-    return [
-        [Button.inline("🆔 TELEGRAM SCAN", b"act_tg"), Button.inline("📱 NUMBER SCAN", b"act_num")],
-        [Button.inline("🎟️ COUPON", b"act_coupon"), Button.inline("💰 REFER & EARN", b"act_refer")],
-        [Button.inline("👤 MY ACCOUNT", b"act_acc"), Button.inline("💎 BUY CREDIT", b"act_buy")],
-    ]
+def page2_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("🗂️ LEAK-OSINT"), KeyboardButton("🗳️ VOTER-INFO"), KeyboardButton("📄 MOBILE-RC")],
+            [KeyboardButton("💸 UPI-INFO"), KeyboardButton("🔥 LPG-INFO"), KeyboardButton("🌐 PAK-INFO")],
+            [KeyboardButton("🚦 CHALLAN"), KeyboardButton("📲 IMEI"), KeyboardButton("🍚 RATION")],
+            [KeyboardButton("🔄 SWITCH-PAGE 1"), KeyboardButton("🏠 MAIN MENU")],
+        ],
+        resize_keyboard=True,
+    )
 
 
-async def delete_after(msg, seconds: int = 180):
-    await asyncio.sleep(seconds)
+def osint_menu_card_text() -> str:
+    return (
+        "╭──────〔 🛠️ OSINT-MENU 〕──────╮\n"
+        "🌐 PUBLIC / SAFE OSINT TOOLS\n"
+        "👇 CHOOSE A TOOL BELOW\n"
+        "──────────────────────────────────\n"
+        "📄 PAGE 1\n"
+        "TELEGRAM | NUMBER | AADHAR-FAM\n"
+        "AADHAR-INFO | VEHICLE-NUM | VEHICLE-INFO\n"
+        "IP-INFO | PIN-CODE | IFSC\n\n"
+        "📄 PAGE 2\n"
+        "LEAK-OSINT | VOTER-INFO | MOBILE-RC\n"
+        "UPI-INFO | LPG-INFO | PAK-INFO\n"
+        "CHALLAN | IMEI | RATION\n"
+        "╰──────────────────────────────────╯"
+    )
+
+
+async def schedule_auto_delete(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, delay: int = AUTO_DELETE_SECONDS):
+    await asyncio.sleep(delay)
     try:
-        await msg.delete()
+        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception:
         pass
 
 
 # ==========================================
-# SAFE PUBLIC LOOKUP FORMATTERS
+# 5. SAFE LOOKUP HELPERS (TG / IP / PIN / IFSC)
 # ==========================================
-def format_phone_check(raw_text: str) -> str:
-    digits = re.sub(r"\D", "", raw_text)
-    if digits.startswith("91") and len(digits) == 12:
-        num = digits[2:]
-        country = "India (+91)"
-    elif len(digits) == 10:
-        num = digits
-        country = "India (+91)"
-    else:
-        num = digits
-        country = "International / Other"
+def estimate_tg_age(uid: int) -> str:
+    if uid <= 0:
+        return "Non-user / Channel / Group Entity"
+    if uid < 100_000_000:
+        return "Approx. 2013 – 2016 (Early IDs)"
+    if uid < 500_000_000:
+        return "Approx. 2016 – 2019"
+    if uid < 1_500_000_000:
+        return "Approx. 2019 – 2021"
+    if uid < 5_500_000_000:
+        return "Approx. 2021 – 2023"
+    if uid < 7_500_000_000:
+        return "Approx. 2023 – 2025"
+    return "Approx. 2025 – 2026+ (Recent IDs)"
 
-    prefix = num[:4] if len(num) >= 4 else "N/A"
-    fetched_time = datetime.now().strftime("%H:%M:%S")
 
-    return (
-        "╭──────〔 📱 **NUMBER RESULT** 〕──────╮\n"
-        "✅ **SCAN SUCCESSFUL**\n\n"
-        f"🎯 **TARGET ›** `{num}`\n"
-        f"🕒 **FETCHED ›** `{fetched_time}`\n"
-        "──────────────────────────────\n"
-        f"🌍 **COUNTRY :** `{country}`\n"
-        f"📡 **SERIES PREFIX :** `{prefix}`\n"
-        f"🔢 **LENGTH :** `{len(num)} digits`\n"
-        "ℹ️ **NOTE :** `Public format check only (connect authorized API for carrier data)`\n"
-        "╰──────────────────────────────╯\n\n"
-        "*Must Save it Anywhere*\n"
-        "*Result Auto-Delete in 3 Minutes*"
+def record_observed_profile(uid: int, full_name: str, username: str | None) -> dict:
+    key = str(uid)
+    hist = db.setdefault("observed_profiles", {}).setdefault(
+        key, {"names": [], "usernames": [], "last_seen": None}
     )
+    hist["last_seen"] = datetime.now().strftime("%d %b %Y, %I:%M %p")
+
+    if full_name and full_name not in hist["names"]:
+        hist["names"].append(full_name)
+
+    if username:
+        clean_u = username if username.startswith("@") else f"@{username}"
+        if clean_u not in hist["usernames"]:
+            hist["usernames"].append(clean_u)
+
+    save_db(db)
+    return hist
 
 
-async def format_tg_check(raw_text: str, msg_event) -> str:
+async def build_tg_report(update: Update, context: ContextTypes.DEFAULT_TYPE, query_text: str) -> str:
     fetched_time = datetime.now().strftime("%H:%M:%S")
-    target_id = "Unknown"
+    msg = update.effective_message
+
+    target_id = None
     name_val = "Unknown"
     uname_val = "None"
     bot_flag = "No"
+    age_est = "Unknown"
+    names_hist_str = "Not recorded yet"
+    unames_hist_str = "Not recorded yet"
 
     try:
-        entity = None
-        if msg_event.fwd_from:
-            fwd = msg_event.fwd_from
-            if isinstance(fwd.from_id, PeerUser):
-                entity = await bot.get_entity(fwd.from_id.user_id)
-            elif fwd.from_name:
-                name_val = fwd.from_name
-                target_id = "Hidden (Forward Privacy ON)"
-        elif raw_text:
-            cleaned = raw_text.strip()
-            target = int(cleaned) if cleaned.lstrip("-").isdigit() else cleaned
-            entity = await bot.get_entity(target)
+        target_chat = None
+        if msg and msg.forward_origin:
+            origin = msg.forward_origin
+            if getattr(origin, "sender_user", None):
+                u = origin.sender_user
+                target_id = u.id
+                name_val = f"{u.first_name or ''} {u.last_name or ''}".strip() or "User"
+                uname_val = f"@{u.username}" if u.username else "None"
+                bot_flag = "Yes" if u.is_bot else "No"
+            elif getattr(origin, "sender_user_name", None):
+                name_val = origin.sender_user_name
+            elif getattr(origin, "chat", None):
+                target_chat = origin.chat
+        elif query_text:
+            cleaned = query_text.strip()
+            target_arg = int(cleaned) if cleaned.lstrip("-").isdigit() else (cleaned if cleaned.startswith("@") else f"@{cleaned}")
+            target_chat = await context.bot.get_chat(target_arg)
 
-        if entity:
-            target_id = str(getattr(entity, "id", "Unknown"))
-            fn = getattr(entity, "first_name", "") or ""
-            ln = getattr(entity, "last_name", "") or ""
-            name_val = f"{fn} {ln}".strip() or getattr(entity, "title", "Unknown")
-            uname_val = f"@{entity.username}" if getattr(entity, "username", None) else "None"
-            bot_flag = "Yes" if getattr(entity, "bot", False) else "No"
+        if target_chat is not None:
+            target_id = target_chat.id
+            if target_chat.type == "private":
+                name_val = f"{target_chat.first_name or ''} {target_chat.last_name or ''}".strip() or "User"
+                bot_flag = "Yes" if getattr(target_chat, "is_bot", False) else "No"
+            else:
+                name_val = target_chat.title or "Chat / Channel"
+            uname_val = f"@{target_chat.username}" if target_chat.username else "None"
+
+        if isinstance(target_id, int):
+            age_est = estimate_tg_age(target_id)
+            hist = record_observed_profile(target_id, name_val, None if uname_val == "None" else uname_val)
+            if hist["names"]:
+                names_hist_str = " → ".join(hist["names"][-5:])
+            if hist["usernames"]:
+                unames_hist_str = " → ".join(hist["usernames"][-5:])
     except Exception as exc:
         name_val = f"Lookup Note: {exc}"
 
     return (
-        "╭──────〔 🆔 **TELEGRAM REPORT** 〕──────╮\n"
-        "✅ **DETAILS FETCHED**\n\n"
-        f"🎯 **TARGET ›** `{target_id}`\n"
-        f"🕒 **FETCHED ›** `{fetched_time}`\n"
-        "──────────────────────────────\n"
-        f"👤 **NAME :** `{name_val}`\n"
-        f"🔗 **USERNAME :** `{uname_val}`\n"
-        f"🤖 **IS BOT :** `{bot_flag}`\n"
-        "📞 **PHONE :** `Protected by Telegram Privacy`\n"
-        "╰──────────────────────────────╯\n\n"
-        "*Must Save it Anywhere*\n"
-        "*Result Auto-Delete in 3 Minutes*"
+        "╭──────〔 🆔 TELEGRAM PROFILE REPORT 〕──────╮\n"
+        f"🎯 TARGET ID › {target_id if target_id is not None else 'Hidden / Unknown'}\n"
+        f"🕒 FETCHED › {fetched_time}\n"
+        "──────────────────────────────────────\n"
+        f"👤 CURRENT NAME : {name_val}\n"
+        f"🔗 CURRENT USERNAME : {uname_val}\n"
+        f"🤖 IS BOT : {bot_flag}\n"
+        f"📅 EST. ACCOUNT AGE : {age_est}\n"
+        f"📝 SEEN NAMES : {names_hist_str}\n"
+        f"🏷️ SEEN USERNAMES : {unames_hist_str}\n"
+        "╰──────────────────────────────────────╯\n"
+        "Result Auto-Delete in 3 Minutes"
     )
 
 
-# ==========================================
-# /START & VERIFY HANDLERS
-# ==========================================
-@bot.on(events.NewMessage(pattern=r"^/start(?:\s+(\d+))?$"))
-async def on_start(event):
-    sender = await event.get_sender()
-    uid = sender.id
-    full_name = f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() or "User"
-    uname = getattr(sender, "username", "") or ""
+def fetch_json_sync(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
-    is_new_user = str(uid) not in db.get("users", {})
-    udata = get_user(uid, full_name, uname)
 
-    ref_str = event.pattern_match.group(1)
-    if is_new_user and ref_str and ref_str.isdigit():
-        ref_id = int(ref_str)
-        if ref_id != uid and str(ref_id) in db.get("users", {}):
-            udata["referred_by"] = ref_id
-            save_db(db)
-
-    joined = await is_user_joined(uid)
-    if not joined:
-        await event.respond(force_sub_text(), buttons=force_sub_buttons())
-        return
-
-    if not udata.get("bonus_claimed", False):
-        udata["verified"] = True
-        udata["bonus_claimed"] = True
-        udata["credits"] = round(udata.get("credits", 0.0) + 2.0, 1)
-        ref_id = udata.get("referred_by")
-        if ref_id and str(ref_id) in db.get("users", {}):
-            db["users"][str(ref_id)]["credits"] = round(db["users"][str(ref_id)].get("credits", 0.0) + 2.0, 1)
-            db["users"][str(ref_id)]["referrals"] = db["users"][str(ref_id)].get("referrals", 0) + 1
-            try:
-                await bot.send_message(ref_id, f"🎉 **New Referral Verified!** `{full_name}` ne join kiya (`+2.0 Credits`).")
-            except Exception:
-                pass
-        save_db(db)
-
-    granted_box = (
-        f"╭───〔 ✅ **ACCESS GRANTED** 〕───╮\n"
-        f"👤 **USER :** `{full_name}`\n"
-        f"💎 **FREE BONUS :** `2 CREDITS`\n"
-        f"💰 **BALANCE :** `{udata['credits']:.1f}`\n"
-        f"╰──────────────────────────────╯\n\n"
-        "👇 **MAIN MENU OPENED**"
+async def build_ip_report(ip_str: str) -> str:
+    ip_clean = ip_str.strip()
+    data = await asyncio.to_thread(fetch_json_sync, f"http://ip-api.com/json/{ip_clean}")
+    if data.get("status") != "success":
+        return f"❌ IP Lookup failed: {data.get('message', 'Invalid IP')}"
+    return (
+        "╭──────〔 🌐 PUBLIC IP REPORT 〕──────╮\n"
+        f"🔹 IP : {data.get('query', ip_clean)}\n"
+        f"🌍 Country : {data.get('country', 'N/A')} ({data.get('countryCode', '')})\n"
+        f"🏙️ Region / City : {data.get('regionName', 'N/A')} / {data.get('city', 'N/A')}\n"
+        f"🏢 ISP : {data.get('isp', 'N/A')}\n"
+        f"📡 ASN / Org : {data.get('as', 'N/A')}\n"
+        "╰────────────────────────────────────╯\n"
+        "Result Auto-Delete in 3 Minutes"
     )
-    await event.respond(granted_box, buttons=reply_menu())
 
 
-@bot.on(events.CallbackQuery(data=b"verify_join"))
-async def on_verify_cb(event):
-    sender = await event.get_sender()
-    uid = sender.id
-    full_name = f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() or "User"
-    uname = getattr(sender, "username", "") or ""
-    udata = get_user(uid, full_name, uname)
+async def build_pincode_report(pin_str: str) -> str:
+    pin_clean = pin_str.strip()
+    if not pin_clean.isdigit() or len(pin_clean) != 6:
+        return "❌ Valid 6-digit Indian PIN code bhejo (e.g. `452001`)."
+    res = await asyncio.to_thread(fetch_json_sync, f"https://api.postalpincode.in/pincode/{pin_clean}")
+    if not res or res[0].get("Status") != "Success" or not res[0].get("PostOffice"):
+        return f"❌ PIN code `{pin_clean}` ke liye data nahi mila."
+    offices = res[0]["PostOffice"]
+    first = offices[0]
+    sample_names = ", ".join(o.get("Name", "") for o in offices[:4])
+    return (
+        "╭──────〔 📮 PIN CODE REPORT 〕──────╮\n"
+        f"🔢 PIN : {pin_clean}\n"
+        f"🏛️ District : {first.get('District', 'N/A')}\n"
+        f"🗺️ State : {first.get('State', 'N/A')}\n"
+        f"📮 Sample Post Offices : {sample_names}\n"
+        "╰──────────────────────────────────╯\n"
+        "Result Auto-Delete in 3 Minutes"
+    )
 
-    joined = await is_user_joined(uid)
-    if not joined:
-        await event.answer("❌ Pehle Channel join karein, phir Verify dabayein!", alert=True)
-        return
 
-    await event.answer("✅ Verification Successful!", alert=False)
-    if not udata.get("bonus_claimed", False):
-        udata["verified"] = True
-        udata["bonus_claimed"] = True
-        udata["credits"] = round(udata.get("credits", 0.0) + 2.0, 1)
-        ref_id = udata.get("referred_by")
-        if ref_id and str(ref_id) in db.get("users", {}):
-            db["users"][str(ref_id)]["credits"] = round(db["users"][str(ref_id)].get("credits", 0.0) + 2.0, 1)
-            db["users"][str(ref_id)]["referrals"] = db["users"][str(ref_id)].get("referrals", 0) + 1
-        save_db(db)
-
+async def build_ifsc_report(ifsc_str: str) -> str:
+    code = ifsc_str.strip().upper()
+    if len(code) != 11:
+        return "❌ Valid 11-character IFSC code bhejo (e.g. `SBIN0000456`)."
     try:
-        await event.delete()
-    except Exception:
-        pass
-
-    granted_box = (
-        f"╭───〔 ✅ **ACCESS GRANTED** 〕───╮\n"
-        f"👤 **USER :** `{full_name}`\n"
-        f"💎 **FREE BONUS :** `2 CREDITS`\n"
-        f"💰 **BALANCE :** `{udata['credits']:.1f}`\n"
-        f"╰──────────────────────────────╯\n\n"
-        "👇 **MAIN MENU OPENED**"
+        data = await asyncio.to_thread(fetch_json_sync, f"https://ifsc.razorpay.com/{code}")
+    except urllib.error.HTTPError:
+        return f"❌ IFSC `{code}` nahi mila."
+    return (
+        "╭──────〔 🏦 IFSC BANK REPORT 〕──────╮\n"
+        f"🏦 Bank : {data.get('BANK', 'N/A')}\n"
+        f"🔑 IFSC : {data.get('IFSC', code)}\n"
+        f"🏢 Branch : {data.get('BRANCH', 'N/A')}\n"
+        f"📍 City / State : {data.get('CITY', 'N/A')} / {data.get('STATE', 'N/A')}\n"
+        "╰──────────────────────────────────╯\n"
+        "Result Auto-Delete in 3 Minutes"
     )
-    await bot.send_message(uid, granted_box, buttons=reply_menu())
 
 
 # ==========================================
-# OWNER ADMIN COMMANDS
+# 6. FORCE-SUB & ACCOUNT/CREDIT HANDLERS
 # ==========================================
-@bot.on(events.NewMessage(pattern=r"^/addcredit\s+(\d+)\s+([0-9.]+)$"))
-async def cmd_addcredit(event):
-    if event.sender_id != OWNER_ID:
+async def is_user_subscribed(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if not FORCE_SUB_CHAT or user_id == OWNER_ID:
+        return True
+    try:
+        member = await context.bot.get_chat_member(chat_id=FORCE_SUB_CHAT, user_id=user_id)
+        return member.status in ("member", "administrator", "creator", "owner")
+    except TelegramError:
+        return False
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sender = update.effective_user
+    if not sender:
         return
-    tid = event.pattern_match.group(1)
-    amt = float(event.pattern_match.group(2))
-    udata = get_user(int(tid))
-    udata["credits"] = round(udata.get("credits", 0.0) + amt, 1)
+
+    referrer_id = None
+    if context.args and context.args[0].startswith("ref_"):
+        ref_num = context.args[0].replace("ref_", "", 1).strip()
+        if ref_num.isdigit():
+            referrer_id = int(ref_num)
+
+    user_data, _ = ensure_user(sender.id, referrer_id=referrer_id)
+    set_user_mode(sender.id, None)
+
+    if not await is_user_subscribed(sender.id, context):
+        await update.effective_message.reply_text(
+            "⚠️ ACCESS LOCKED\n\nChannel join karo aur VERIFY NOW dabao.",
+            reply_markup=force_sub_keyboard(),
+        )
+        return
+
+    await update.effective_message.reply_text(
+        "╭──────〔 ✅ ACCESS GRANTED 〕──────╮\n"
+        f"👋 Welcome, {sender.first_name or 'User'}!\n"
+        f"💳 Credits: {user_data['credits']} | 👥 Referrals: {user_data['referrals']}\n"
+        "╰──────────────────────────────────╯\n\n"
+        "📌 MAIN MENU OPENED",
+        reply_markup=main_reply_keyboard(),
+    )
+
+
+async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    user_id = query.from_user.id
+    ensure_user(user_id)
+
+    if await is_user_subscribed(user_id, context):
+        await query.answer("Verified!")
+        await query.edit_message_text("✅ ACCESS GRANTED — /start ya niche ke buttons use karo.")
+    else:
+        await query.answer("❌ Pehle channel join karo!", show_alert=True)
+
+
+async def send_account_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    u, _ = ensure_user(user.id)
+    await update.effective_message.reply_text(
+        "╭──────〔 👤 MY-ACCOUNT-INFO 〕──────╮\n"
+        f"🆔 User ID : {user.id}\n"
+        f"👤 Name : {user.full_name}\n"
+        f"🔗 Username : {'@' + user.username if user.username else 'None'}\n"
+        f"💳 Credits : {u.get('credits', 0)}\n"
+        f"👥 Referrals : {u.get('referrals', 0)}\n"
+        f"📅 Joined : {u.get('joined_at', 'N/A')}\n"
+        "╰───────────────────────────────────╯"
+    )
+
+
+async def send_referral_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    me = await context.bot.get_me()
+    u, _ = ensure_user(user.id)
+    await update.effective_message.reply_text(
+        "🎁 REFER & EARN\n"
+        f"Your Link: https://t.me/{me.username}?start=ref_{user.id}\n"
+        f"Bonus per Referral: +{REFERRAL_BONUS} credits\n"
+        f"Total Referrals: {u.get('referrals', 0)}"
+    )
+
+
+async def send_buy_credit_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    u, _ = ensure_user(user.id)
+    await update.effective_message.reply_text(
+        "💳 BUY / GET CREDITS\n"
+        f"Current Balance: {u.get('credits', 0)} credits\n"
+        f"• Free Referral: +{REFERRAL_BONUS} credits\n"
+        f"• Daily Bonus (/daily): +{DAILY_BONUS} credits\n"
+        f"• Coupon (/redeem <code>): Redeem active code\n"
+        "• Direct credit add ke liye Owner se contact karo."
+    )
+
+
+async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    u, _ = ensure_user(user.id)
+    now_ts = int(time.time())
+    last_ts = int(u.get("last_daily", 0))
+    if now_ts - last_ts < 86400:
+        rem = 86400 - (now_ts - last_ts)
+        await update.effective_message.reply_text(f"⏳ Daily bonus already claimed. Next in {rem // 3600}h {(rem % 3600) // 60}m.")
+        return
+    u["credits"] = u.get("credits", 0) + DAILY_BONUS
+    u["last_daily"] = now_ts
     save_db(db)
-    await event.respond(f"✅ **Added `+{amt:.1f}` credits to `{tid}`. Balance:** `{udata['credits']:.1f}`")
+    await update.effective_message.reply_text(f"🎉 Daily Bonus +{DAILY_BONUS} credits! Balance: {u['credits']}")
 
 
-@bot.on(events.NewMessage(pattern=r"^/addcoupon\s+(\S+)\s+([0-9.]+)$"))
-async def cmd_addcoupon(event):
-    if event.sender_id != OWNER_ID:
+async def redeem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
         return
-    code = event.pattern_match.group(1).upper()
-    amt = float(event.pattern_match.group(2))
-    db.setdefault("coupons", {})[code] = {"credits": amt, "used_by": []}
+    if not context.args:
+        set_user_mode(user.id, "coupon")
+        await update.effective_message.reply_text("🎟️ Apna COUPON code bhejo:")
+        return
+
+    code = context.args[0].strip().upper()
+    u, _ = ensure_user(user.id)
+    coupon = db.setdefault("coupons", {}).get(code)
+    if not coupon:
+        await update.effective_message.reply_text("❌ Invalid coupon code.")
+        return
+    if code in u.get("claimed_coupons", []):
+        await update.effective_message.reply_text("⚠️ Ye coupon pehle hi claim ho chuka hai.")
+        return
+    if coupon.get("used", 0) >= coupon.get("max_uses", 1):
+        await update.effective_message.reply_text("❌ Coupon limit khatam ho gayi hai.")
+        return
+
+    reward = int(coupon.get("credits", 0))
+    u["credits"] = u.get("credits", 0) + reward
+    u.setdefault("claimed_coupons", []).append(code)
+    coupon["used"] = coupon.get("used", 0) + 1
     save_db(db)
-    await event.respond(f"🎟️ **Coupon `{code}` (`+{amt:.1f}` credits) created.**")
+    await update.effective_message.reply_text(f"✅ Redeemed +{reward} credits! Balance: {u['credits']}")
 
 
 # ==========================================
-# INLINE CALLBACKS
+# 7. TOOL EXECUTION & TEXT ROUTER
 # ==========================================
-@bot.on(events.CallbackQuery(pattern=r"^act_(\w+)$"))
-async def on_inline_action(event):
-    act = event.pattern_match.group(1)
-    if isinstance(act, bytes):
-        act = act.decode()
-    uid = event.sender_id
-    udata = get_user(uid)
-
-    if act == "tg":
-        pending_mode[uid] = "telegram"
-        await event.answer("Telegram scan mode")
-        await event.respond("🆔 **Username, User ID bhejein ya message forward karein:**")
-    elif act == "num":
-        pending_mode[uid] = "number"
-        await event.answer("Number scan mode")
-        await event.respond("📱 **Phone number bhejein (Example: `9876543210` ya `+919876543210`):**")
-    elif act == "coupon":
-        pending_mode[uid] = "coupon"
-        await event.answer("Coupon mode")
-        await event.respond("🎟️ **Coupon code bhejein (`AURAA5` ya `WELCOME2`):**")
-    elif act == "refer":
-        me = await bot.get_me()
-        link = f"https://t.me/{me.username}?start={uid}"
-        await event.answer("Referral link")
-        await event.respond(
-            f"💰 **REFER & EARN**\n• **Per Verified Referral:** `+2.0 Credits`\n• **Total Referrals:** `{udata.get('referrals', 0)}`\n• **Link:** `{link}`"
-        )
-    elif act == "acc":
-        await event.answer("Account info")
-        await event.respond(
-            f"👤 **MY ACCOUNT INFO**\n• **User ID:** `{uid}`\n• **Balance:** `{udata.get('credits', 0.0):.1f}`\n• **Referrals:** `{udata.get('referrals', 0)}`"
-        )
-    elif act == "buy":
-        await event.answer("Contact Owner")
-        await event.respond(f"💎 **BUY CREDITS**\n• **Owner ID:** `{OWNER_ID}`\n• Credits ke liye Owner se contact karein.")
-
-
-# ==========================================
-# PRIVATE MENU & INPUT ROUTER
-# ==========================================
-@bot.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
-async def on_private_msg(event):
-    raw = (event.raw_text or "").strip()
-    if raw.startswith("/"):
+async def run_paid_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, tool_type: str, query_text: str):
+    user = update.effective_user
+    if not user:
+        return
+    if not await is_user_subscribed(user.id, context):
+        await update.effective_message.reply_text("⚠️ Pehle channel join karke VERIFY NOW karo.", reply_markup=force_sub_keyboard())
         return
 
-    sender = await event.get_sender()
-    uid = sender.id
-    full_name = f"{getattr(sender, 'first_name', '') or ''} {getattr(sender, 'last_name', '') or ''}".strip() or "User"
-    uname = getattr(sender, "username", "") or ""
-    udata = get_user(uid, full_name, uname)
-
-    if not await is_user_joined(uid):
-        await event.respond(force_sub_text(), buttons=force_sub_buttons())
-        return
-
-    if raw == "TELEGRAM":
-        pending_mode[uid] = "telegram"
-        await event.respond("🆔 **Username, User ID bhejein ya message forward karein:**")
-        return
-
-    if raw == "NUMBER":
-        pending_mode[uid] = "number"
-        await event.respond("📱 **Phone number bhejein (Example: `9876543210` ya `+919876543210`):**")
-        return
-
-    if raw == "SELECT USER":
-        pending_mode[uid] = "telegram"
-        await event.respond("👤 **Kisi user ka `@username`, `User ID`, ya forwarded message bhejein:**")
-        return
-
-    if raw == "OPEN-OSINT-MENU":
-        pending_mode.pop(uid, None)
-        await event.respond(f"⚡ **{BOT_TITLE} MENU**\n💰 **Balance:** `{udata['credits']:.1f}`", buttons=inline_menu())
-        return
-
-    if raw == "COUPON":
-        pending_mode[uid] = "coupon"
-        await event.respond("🎟️ **Coupon code bhejein (`AURAA5` ya `WELCOME2`):**")
-        return
-
-    if raw == "REFER & EARN":
-        me = await bot.get_me()
-        link = f"https://t.me/{me.username}?start={uid}"
-        await event.respond(
-            f"💰 **REFER & EARN**\n• **Per Verified Referral:** `+2.0 Credits`\n• **Total Referrals:** `{udata.get('referrals', 0)}`\n• **Link:** `{link}`"
+    u, _ = ensure_user(user.id)
+    if user.id != OWNER_ID and u.get("credits", 0) < LOOKUP_COST:
+        await update.effective_message.reply_text(
+            f"❌ Insufficient Credits! Needed: {LOOKUP_COST}, Available: {u.get('credits', 0)}."
         )
         return
 
-    if raw == "BUY CREDIT":
-        await event.respond(f"💎 **BUY CREDITS**\n• **Owner ID:** `{OWNER_ID}`\n• Credits ke liye Owner se contact karein.")
+    if tool_type == "tg":
+        report = await build_tg_report(update, context, query_text)
+    elif tool_type == "ip":
+        report = await build_ip_report(query_text)
+    elif tool_type == "pin":
+        report = await build_pincode_report(query_text)
+    elif tool_type == "ifsc":
+        report = await build_ifsc_report(query_text)
+    else:
+        report = "❌ Unknown tool."
+
+    if user.id != OWNER_ID:
+        u["credits"] = max(0, u.get("credits", 0) - LOOKUP_COST)
+        save_db(db)
+
+    set_user_mode(user.id, None)
+    sent = await update.effective_message.reply_text(report)
+    asyncio.create_task(schedule_auto_delete(context, sent.chat_id, sent.message_id, AUTO_DELETE_SECONDS))
+
+
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or msg.chat.type != "private":
         return
 
-    if raw == "MY-ACCOUNT-INFO":
-        await event.respond(
-            f"👤 **MY ACCOUNT INFO**\n• **User:** `{udata.get('name', 'User')}`\n• **User ID:** `{uid}`\n• **Balance:** `{udata.get('credits', 0.0):.1f}`\n• **Referrals:** `{udata.get('referrals', 0)}`\n• **Joined:** `{udata.get('joined_at', 'N/A')}`"
+    if not await is_user_subscribed(user.id, context):
+        await msg.reply_text("⚠️ Channel join karo aur VERIFY NOW dabao.", reply_markup=force_sub_keyboard())
+        return
+
+    text = (msg.text or "").strip()
+    u, _ = ensure_user(user.id)
+
+    # Inactive / Placeholder buttons (UI present, no lookup action, 0 credit deducted)
+    if text in UNAVAILABLE_BUTTONS:
+        set_user_mode(user.id, None)
+        label = text.split(maxsplit=1)[-1]
+        await msg.reply_text(
+            f"⚠️ **{label}** tool abhi available nahi hai (Under Maintenance).\n"
+            "Koi credit deduct nahi hua hai."
         )
         return
 
-    mode = pending_mode.get(uid)
-    if not mode:
+    # Navigation & menu switching
+    if text == "📂 OPEN-OSINT-MENU":
+        set_user_mode(user.id, None)
+        await msg.reply_text(osint_menu_card_text(), reply_markup=page1_reply_keyboard())
+        return
+    if text == "🔄 SWITCH-PAGE 2":
+        set_user_mode(user.id, None)
+        await msg.reply_text("📄 Switched to PAGE 2", reply_markup=page2_reply_keyboard())
+        return
+    if text == "🔄 SWITCH-PAGE 1":
+        set_user_mode(user.id, None)
+        await msg.reply_text("📄 Switched to PAGE 1", reply_markup=page1_reply_keyboard())
+        return
+    if text == "🏠 MAIN MENU":
+        set_user_mode(user.id, None)
+        await msg.reply_text("🏠 MAIN MENU OPENED", reply_markup=main_reply_keyboard())
         return
 
+    # Working safe tools
+    if text in ("🔍 TELEGRAM", "👤 SELECT USER"):
+        set_user_mode(user.id, "tg")
+        await msg.reply_text("🔍 Target @username, User ID bhejo, ya user ka message forward karo.")
+        return
+    if text == "🌐 IP-INFO":
+        set_user_mode(user.id, "ip")
+        await msg.reply_text("🌐 Public IP address bhejo (e.g. `8.8.8.8`).")
+        return
+    if text == "📮 PIN-CODE":
+        set_user_mode(user.id, "pin")
+        await msg.reply_text("📮 6-digit PIN code bhejo (e.g. `452001`).")
+        return
+    if text == "🏦 IFSC":
+        set_user_mode(user.id, "ifsc")
+        await msg.reply_text("🏦 11-digit IFSC code bhejo (e.g. `SBIN0000456`).")
+        return
+
+    if text == "🎟️ COUPON":
+        set_user_mode(user.id, "coupon")
+        await msg.reply_text("🎟️ Coupon code bhejo:")
+        return
+    if text == "🎁 REFER & EARN":
+        await send_referral_info(update, context)
+        return
+    if text == "💳 BUY CREDIT":
+        await send_buy_credit_info(update, context)
+        return
+    if text == "👤 MY-ACCOUNT-INFO":
+        await send_account_info(update, context)
+        return
+
+    # Pending input handling
+    mode = u.get("pending_mode")
     if mode == "coupon":
-        code = raw.upper()
-        pending_mode.pop(uid, None)
-        c_data = db.get("coupons", {}).get(code)
-        if not c_data:
-            await event.respond("❌ **Invalid coupon code!**")
-            return
-        if uid in c_data.get("used_by", []):
-            await event.respond("⚠️ **Yeh coupon aap pehle use kar chuke hain.**")
-            return
-        c_data.setdefault("used_by", []).append(uid)
-        udata["credits"] = round(udata.get("credits", 0.0) + c_data["credits"], 1)
-        save_db(db)
-        await event.respond(f"✅ **Coupon applied! `+{c_data['credits']:.1f}` credits added. Balance:** `{udata['credits']:.1f}`")
+        set_user_mode(user.id, None)
+        context.args = [text]
+        await redeem_cmd(update, context)
+        return
+    if mode in ("tg", "ip", "pin", "ifsc"):
+        await run_paid_tool(update, context, mode, text)
         return
 
-    if udata.get("credits", 0.0) < 1.0:
-        pending_mode.pop(uid, None)
-        await event.respond("❌ **Credits khatam ho gaye hain! `REFER & EARN` ya `BUY CREDIT` use karein.**")
+    # Direct forwarded message / @username / numeric ID
+    if msg.forward_origin or (text.startswith("@") and len(text) > 1) or text.lstrip("-").isdigit():
+        await run_paid_tool(update, context, "tg", text)
+
+
+# ==========================================
+# 8. OWNER COMMANDS
+# ==========================================
+async def addcredit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
         return
-
-    if mode == "number":
-        digits = re.sub(r"\D", "", raw)
-        if len(digits) < 10:
-            await event.respond("❌ **Kam se kam 10 digit ka valid number bhejein.**")
-            return
-        pending_mode.pop(uid, None)
-        udata["credits"] = round(udata.get("credits", 0.0) - 1.0, 1)
-        save_db(db)
-        text = format_phone_check(raw)
-        sent = await event.respond(f"{text}\n\n💰 **BALANCE LEFT :** `{udata['credits']:.1f}`")
-        asyncio.create_task(delete_after(sent, 180))
+    if len(context.args) < 2 or not context.args[0].lstrip("-").isdigit() or not context.args[1].lstrip("-").isdigit():
+        await update.effective_message.reply_text("Usage: /addcredit <user_id> <amount>")
         return
+    uid, amt = int(context.args[0]), int(context.args[1])
+    u, _ = ensure_user(uid)
+    u["credits"] = u.get("credits", 0) + amt
+    save_db(db)
+    await update.effective_message.reply_text(f"✅ Added {amt} credits to {uid}. Balance: {u['credits']}")
 
-    if mode == "telegram":
-        if not raw and not event.fwd_from:
-            await event.respond("❌ **Username, User ID, ya forwarded message bhejein.**")
+
+async def addcoupon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if len(context.args) < 3 or not context.args[1].isdigit() or not context.args[2].isdigit():
+        await update.effective_message.reply_text("Usage: /addcoupon <CODE> <credits> <max_uses>")
+        return
+    code, c_val, max_u = context.args[0].upper(), int(context.args[1]), int(context.args[2])
+    db.setdefault("coupons", {})[code] = {"credits": c_val, "max_uses": max_u, "used": 0}
+    save_db(db)
+    await update.effective_message.reply_text(f"✅ Coupon {code} created (+{c_val} credits, max {max_u}).")
+
+
+async def send_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    msg = update.effective_message
+    if msg.reply_to_message and msg.reply_to_message.from_user and context.args:
+        target_chat = msg.reply_to_message.from_user.id
+        text_to_send = " ".join(context.args)
+    else:
+        if len(context.args) < 2:
+            await msg.reply_text("Usage: /send <chat_id/@username> <message>")
             return
-        pending_mode.pop(uid, None)
-        udata["credits"] = round(udata.get("credits", 0.0) - 1.0, 1)
-        save_db(db)
-        text = await format_tg_check(raw, event)
-        sent = await event.respond(f"{text}\n\n💰 **BALANCE LEFT :** `{udata['credits']:.1f}`")
-        asyncio.create_task(delete_after(sent, 180))
+        t_raw = context.args[0].strip()
+        target_chat = int(t_raw) if t_raw.lstrip("-").isdigit() else (t_raw if t_raw.startswith("@") else f"@{t_raw}")
+        text_to_send = " ".join(context.args[1:])
+    try:
+        sent = await context.bot.send_message(chat_id=target_chat, text=text_to_send)
+        await msg.reply_text(f"✅ Sent to {sent.chat_id}")
+    except Exception as e:
+        await msg.reply_text(f"❌ Failed: {e}")
 
 
-async def main():
-    await bot.start(bot_token=BOT_TOKEN)
-    print(f"{BOT_TITLE} IS LIVE!", flush=True)
-    await bot.run_until_disconnected()
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /broadcast <message>")
+        return
+    msg_text = " ".join(context.args)
+    uids = list(db.get("users", {}).keys())
+    sent = failed = 0
+    st = await update.effective_message.reply_text(f"📣 Broadcasting to {len(uids)} users...")
+    for u_str in uids:
+        try:
+            await context.bot.send_message(chat_id=int(u_str), text=msg_text)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+    await st.edit_text(f"✅ Broadcast done. Sent: {sent} | Failed: {failed}")
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != OWNER_ID:
+        return
+    await update.effective_message.reply_text(
+        f"📊 Users: {len(db.get('users', {}))} | Coupons: {len(db.get('coupons', {}))} | Profiles: {len(db.get('observed_profiles', {}))}"
+    )
+
+
+# ==========================================
+# 9. STARTUP
+# ==========================================
+def main():
+    start_health_server()
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("daily", daily_cmd))
+    app.add_handler(CommandHandler("redeem", redeem_cmd))
+    app.add_handler(CommandHandler("addcredit", addcredit_cmd))
+    app.add_handler(CommandHandler("addcoupon", addcoupon_cmd))
+    app.add_handler(CommandHandler("send", send_cmd))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
+
+    app.add_handler(CallbackQueryHandler(verify_callback, pattern="^verify_sub$"))
+    app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, text_router))
+
+    print("Starting AURAA Multi-Page Bot...")
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(main())
-    finally:
-        loop.close()
+    main()
